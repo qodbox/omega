@@ -245,7 +245,7 @@ JWT tokens signed by [golang-jwt](https://github.com/golang-jwt/jwt), OAuth
 providers by [goth](https://github.com/markbates/goth).
 
 ```
-POST /api/auth/register    create an account
+POST /api/auth/register    create an account (202, no session: sign in next)
 POST /api/auth/login       sign in
 POST /api/auth/refresh     rotate the pair
 POST /api/auth/logout      revoke this sign-in
@@ -258,10 +258,21 @@ GET  /api/auth/{provider}          start an OAuth sign-in
 GET  /api/auth/{provider}/callback finish it
 ```
 
+`POST /api/auth/register` answers **202** with the same body whether the
+address was free or already has an account
+(`{"message":"If this address can be used, the account is ready. Sign in to continue."}`),
+so it cannot be used to find out who is registered. A taken address is left
+untouched, nothing is created or sent, the password is hashed on both paths,
+and every call lasts at least `AUTH_REGISTER_FLOOR` (750 ms by default), longer
+than creating an account takes, so the response time does not tell either. Registration opens **no session**
+(no token, no cookie): the client signs in with `/api/auth/login` next. An
+invalid payload still gets 422. Login answers an unknown address and a wrong
+password with the same 401, after the same bcrypt work.
+
 ### Two transports: cookies for browsers, bearer for API clients
 
 **Cookie mode** (the default, `AUTH_COOKIES=true`): no token is ever readable by
-JavaScript. Login, register, refresh and the OAuth callback set three cookies and
+JavaScript. Login, refresh and the OAuth callback set three cookies and
 answer `{"token_type":"Cookie","expires_in":900,"user":{...}}`, without tokens:
 
 | Cookie | Holds | Attributes |
@@ -282,7 +293,7 @@ authenticate with the same cookie; the WebSocket upgrade is refused from an
 origin outside `CORS_ORIGINS` (cross-site WebSocket hijacking).
 
 **Bearer mode** is unchanged for mobile apps, server-to-server calls and tests:
-send `X-Omega-Auth: bearer` on login/register (or turn cookies off) and the body
+send `X-Omega-Auth: bearer` on login (or turn cookies off) and the body
 carries `access_token`, `refresh_token`, `token_type: "Bearer"`, `expires_in`;
 then send `Authorization: Bearer <access_token>`. A bearer request is never
 asked for a CSRF token, and `/refresh` and `/logout` still accept
@@ -334,25 +345,39 @@ GOOGLE_CLIENT_SECRET=...
 Known: `google`, `github`, `gitlab`, `microsoftonline`, `facebook`, `discord`,
 `linkedin`. The callback URL is built from `APP_URL`.
 
+A provider sign-in is accepted only when the provider vouches for the email
+address: its profile says so (`email_verified`, `verified_email` or `verified`,
+as Google and Discord send), or the provider is GitHub, which only
+ever hands out a verified address. Otherwise the callback answers 403, the
+same answer whether an account holds the address or not, and nothing is
+created. A provider whose profile carries no such flag (`microsoftonline`
+through Microsoft Graph, `gitlab`, `facebook`, `linkedin`) therefore cannot
+sign anyone in: its users sign up with a password instead.
+
 ## Architecture
 
 ```
 omega/
-├── cmd/omega/          Cobra CLI + generator stubs (go:embed)
+├── cmd/omega/          Cobra CLI, generator stubs and web:* starter kits (go:embed)
 ├── internal/
 │   ├── kernel/         config, logger, container, bootstrap, JSON errors
 │   ├── router/         Fiber wrapper, named URLs, route model binding
 │   ├── api/            registry: REST, OpenAPI, GraphQL, embedded consoles
-│   ├── auth/           JWT guard, revocable refresh tokens, OAuth providers
+│   ├── auth/           JWT guard, revocable refresh tokens, cookies + CSRF, OAuth providers
 │   ├── validation/     bind + validate, uniform 422
+│   ├── policy/         abilities, Before hooks, the can() middleware
 │   ├── queue/          database-backed queue, worker, retries, crash recovery
 │   ├── events/         in-process bus, synchronous or deferred listeners
-│   ├── scheduler/      periodic and daily tasks
+│   ├── scheduler/      periodic and daily tasks, one run per slot across replicas
 │   ├── cache/          in-memory key-value with TTL
 │   ├── mail/           log and SMTP drivers
 │   ├── storage/        local disk, paths confined to the root
-│   ├── broadcast/      SSE with channels and heartbeat
+│   ├── broadcast/      SSE and WebSocket with channels and heartbeat
+│   ├── notify/         notifications over the mail and broadcast channels
 │   ├── observability/  Prometheus metrics per route
+│   ├── billing/        Stripe subscriptions, signed webhooks
+│   ├── currency/       ECB rates, conversion, formatting
+│   ├── mcp/            Model Context Protocol server (omega mcp)
 │   └── database/       multi-connection GORM, migrations, seeds, factories
 ├── app/
 │   ├── models/         rows, nothing more
@@ -364,11 +389,18 @@ omega/
 │   ├── jobs/           the queue's tasks
 │   └── listeners/      the reactions to events
 ├── database/           migrations/ seeds/ factories/ and the SQLite file
-├── web/                Nuxt 4 interface (SPA, own components, i18n, theme)
-├── routes/             api.go · auth.go · auth_docs.go · workers.go
-├── config/             app.yaml · database.yaml · auth.yaml · queue.yaml · mail.yaml · storage.yaml
-└── tests/unit/
+├── routes/             api.go · auth.go · auth_docs.go · billing.go · currency.go · security.go · workers.go
+├── config/             one YAML file per namespace: app, api, auth, database, queue, scheduler, mail, storage, …
+├── docs/               architecture, operations runbooks, security, OpenAPI snapshot
+└── tests/              unit/ · integration/ · arch/ (import rules) · generators/ (generated code compiles)
 ```
+
+There is no `web/` directory in this repository: a frontend is generated on
+demand by `omega web:nuxt`, `omega web:react` or `omega web:next` (see
+[Choosing your frontend](#choosing-your-frontend)).
+
+The packages, the request lifecycle and the deployment topology are described
+in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### The path of a request
 
@@ -379,11 +411,10 @@ func (a *AuthController) Register(c fiber.Ctx) error {
     if err != nil {
         return err                                       // 422 rendered by the kernel
     }
-    session, err := a.auth.Register(c.Context(), *body)  // call
-    if err != nil {
+    if err := a.auth.Register(c.Context(), *body); err != nil {  // call
         return translate(err)
     }
-    return c.Status(201).JSON(sessionResponse(session))   // answer
+    return c.Status(202).JSON(fiber.Map{"message": RegisteredMessage})  // answer
 }
 ```
 
@@ -411,8 +442,12 @@ A failure always produces the same shape, without anyone writing it:
 
 **The framework lives in `internal/`.** The Omega repository *is* the
 application skeleton: `app/`, `routes/` and `config/` are part of the same
-module. Application code never imports `internal/` directly — except
-`validation`, whose error shape is part of the public contract.
+module. Application code reaches the framework through the `omega` facade or
+through framework packages (`validation`, `auth`, `policy`, `events`, …), but
+never boots it: `app/` does not import `internal/kernel`, `internal/router`,
+`routes` or `cmd`, and inside `app/` only controllers import Fiber. The
+framework, in turn, does not import the application. These rules are enforced
+by `tests/arch` and listed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#import-rules).
 
 **Pure-Go SQLite** (`github.com/glebarez/sqlite`). No cgo dependency:
 `omega build` produces a static binary that cross-compiles and runs on a
@@ -503,7 +538,9 @@ The command then prints the block of routes to paste into `routes/api.go`.
 
 Without a flag, each generator writes **only** its file, and that file compiles
 on its own: `make:controller Post` produces a standalone controller, with no
-service or model to create first. Add `-f` to overwrite an existing file.
+service or model to create first. Add `--force` to overwrite an existing file
+(`-f` means `--factory`). `tests/generators` runs every generator on a copy of
+the module and requires the result to compile.
 
 ### Generators wire themselves in
 
@@ -591,12 +628,19 @@ error message is replaced by `[payload]`.
 | `heartbeat` | `30s` | how often a running job refreshes its claim |
 | `timeout` | `2m` | default bound of one attempt, below `stuck_after` |
 | `shutdown_timeout` | `30s` | drain time on SIGTERM; keep the container's stop grace period above it |
-| `metrics_addr` | empty | serve the worker's `/metrics` on this address, e.g. `:9090` |
+| `metrics_addr` | empty | serve the worker's `/metrics` on this address, e.g. `127.0.0.1:9090` (`QUEUE_METRICS_ADDR`) |
 
 The API's `/api/metrics` includes the queue depth per status
 (`omega_queue_jobs{status=...}`) and the counters of its own process; a worker
 started with `metrics_addr` exposes its `processed`, `failed`, `retried`,
 `interrupted`, `reclaimed`, `lost` and `store_errors` counters.
+
+The worker's endpoint asks for the same bearer token as `/api/metrics`
+(`METRICS_TOKEN`). Without a token it may only listen on the loopback interface
+(`localhost`, `127.0.0.1`, `::1`): `queue:work` refuses to start when
+`metrics_addr` reaches beyond it (`:9090`, `0.0.0.0:9090`, a public address) and
+`METRICS_TOKEN` is empty. In a container, where Prometheus scrapes from another
+host, set `METRICS_TOKEN`.
 
 ```go
 app.Events.Listen("user.registered", "log", listeners.LogRegistration(app.Log))
@@ -798,11 +842,76 @@ off, both endpoints are not served at all.
 
 ```go
 omega.Broadcast().Publish("orders", "created", order)
+
+// Send is Publish with the error (a message too large for the bus, below).
+if _, err := omega.Broadcast().Send("orders", "created", fiber.Map{"id": order.ID}); err != nil {
+	return err
+}
 ```
+
+### Who hears a channel: the `broadcast.listen` policy
+
+A stream or a socket hears the channels it was admitted to, and nothing else.
+With no `?channels=` it joins the caller's own channel (`users.<id>`); every
+channel, asked in `?channels=` or in a socket `subscribe` message, must pass the
+`broadcast.listen` ability of `app/policies` (`policies.AbilityListen`, the
+channel name as subject). By default a member hears their own channel only and
+admins hear every channel. A channel the policy refuses is a 403 for a stream
+and an `error` message for a socket. While the connection stays open the account is read again every 30
+seconds: a demotion drops the channels the policy no longer allows (a `revoked`
+event), and a deleted account, a sign-out everywhere or an expired token closes
+the connection. One account holds at most 8 connections and one connection at
+most 64 channels.
+
+To open more channels, redefine the ability through `policies.Extend`:
+
+```go
+policies.Extend(func(gate *policy.Registry) {
+	gate.Define(policies.AbilityListen, func(ctx context.Context, actor, subject any) bool {
+		user, ok := actor.(*models.User)
+		channel, _ := subject.(string)
+		return ok && (channel == policies.UserChannel(user.ID) || channel == "announcements")
+	})
+})
+```
+
+### Several replicas: the broadcast bus
+
+Each process holds its own hub. On PostgreSQL the hubs are linked through
+`LISTEN/NOTIFY` on the application's own database, so a message published on
+one API replica, by a queue worker or by the scheduler reaches the streams and
+sockets held by every API replica. The bus only carries messages: each replica
+still decides who hears what, with the policy above, when a client joins a
+channel and while it stays open.
+
+| Setting | Default | |
+|---|---|---|
+| `BROADCAST_BUS` (`broadcast.bus`) | `auto` | `auto`: PostgreSQL bus when the default connection is PostgreSQL, in-process otherwise. `postgres`: the bus, and the boot fails on another engine. `memory`: in-process only. |
+| `BROADCAST_CHANNEL` (`broadcast.channel`) | `omega_broadcast` | the `NOTIFY` channel; change it only when two applications share one database |
+
+What to know:
+
+- **Size.** With the PostgreSQL bus a message is at most 7000 bytes once
+  encoded (PostgreSQL refuses a `NOTIFY` of 8000). A larger one is refused with
+  `broadcast.ErrPayloadTooLarge` and reaches nobody, not even the local
+  clients: it is never cut off. `Send` and `omega.Notify` return the error,
+  `Publish` logs it. Send an id and let the client fetch the rest.
+- **At most once.** Messages published while a listener reconnects (the
+  database restarted, a network cut) are lost; the listener reconnects by
+  itself, waiting 0.5 s then twice as long each time up to 30 s, and logs
+  `broadcast: bus` on each failure. A client that needs every event reloads its
+  state when it reconnects.
+- **Connections.** Each API replica keeps one connection of its pool on
+  `LISTEN`; workers, the scheduler and CLI commands only send.
+- **SQLite and MySQL** keep the in-process hub: a message reaches only the
+  clients of the process that published it, and a queue worker in another
+  process reaches no client. The API logs it once at boot (`broadcast:
+  in-process bus ... (single replica)`). Run a single API process there, with
+  the jobs that broadcast in the same process.
 
 ### Rate limiting
 
-Three independent layers:
+Independent limits, each with its own counter:
 
 | Scope | Default | Variables |
 |---|---|---|
@@ -816,18 +925,43 @@ The credentials limit covers `login`, `register` and `password`. Every limit is
 keyed on the client address alone: an unverified bearer token is never a key,
 or anyone could open a fresh bucket per request with random tokens.
 
-The per-account limit is counted **in the database**, in `login_attempts`: it
-therefore holds across replicas and restarts, and a distributed attack from
-thousands of addresses does not get around it. The counter drops back to zero on
-the first successful sign-in; an hourly task purges expired attempts.
+**Where the per-address limits count.** On PostgreSQL and MySQL, the limiters
+count in the `rate_limits` table (created by the migrations), which every
+replica shares: a limit of 10 per minute holds across all of them instead of
+becoming 10 per replica, and survives a restart. Each hit is one atomic
+conditional `UPDATE` (or the first `INSERT` of a window); expired windows are
+purged as hits come in. On SQLite, which is one process and one writer, they
+count in memory by default.
+
+| Variable | Default | |
+|---|---|---|
+| `RATELIMIT_STORE` (`app.ratelimit.store`) | `auto` | `database` (the `rate_limits` table), `memory` (this process only) or `auto` (database on PostgreSQL/MySQL, memory on SQLite) |
+| `RATELIMIT_GLOBAL_STORE` (`app.ratelimit.global_store`) | empty | the store of the limiter on every route only, e.g. `memory` to spare the database one write per request; empty: the same as `RATELIMIT_STORE` |
+
+When the shared counters fail (the database is down, the `rate_limits` table
+is missing because the migrations did not run), each process counts alone in
+memory meanwhile, logs a warning once a minute and counts the failure in
+`omega_ratelimit_store_errors_total`: the limit degrades to one per replica,
+never to no limit, and a request is never refused because of the store.
+`omega_ratelimit_shared` (1 when the limiters count in the database) and
+`omega_ratelimit_rejected_total` (429 answers of this process) are in
+`/api/metrics` too. Your own routes get the same shared counters with
+`app.RateLimiter(limiter.Config{...})`, which takes Fiber's limiter
+configuration (fixed window only).
+
+The per-account limit is counted **in the database**, in `login_attempts`, on
+every driver: it therefore holds across replicas and restarts, and a
+distributed attack from thousands of addresses does not get around it. The
+counter drops back to zero on the first successful sign-in; an hourly task
+purges expired attempts.
 
 Behind a reverse proxy, set `APP_PROXY_HEADER` and `APP_TRUSTED_PROXIES` (comma-
 separated addresses or CIDRs) — otherwise every request shares the proxy's
-address and the per-address limit becomes useless. The header is read only on
-requests coming from an address in `APP_TRUSTED_PROXIES`, so setting
-`APP_PROXY_HEADER` alone has no effect (a warning says so at boot). Prefer a
-header the proxy overwrites (`X-Real-IP`) to one it appends to
-(`X-Forwarded-For`), whose first entry the client writes.
+address and every per-address limit, shared or not, becomes one bucket for all
+your users. The header is read only on requests coming from an address in
+`APP_TRUSTED_PROXIES`, so setting `APP_PROXY_HEADER` alone has no effect (a
+warning says so at boot). Prefer a header the proxy overwrites (`X-Real-IP`) to
+one it appends to (`X-Forwarded-For`), whose first entry the client writes.
 
 ### Security headers
 
@@ -850,9 +984,10 @@ sent with `Cache-Control: no-store`.
 
 ## Choosing your frontend
 
-`web/` is disposable. Delete it, run one command, and the whole setup comes
-back — home page, documentation, sign-in, dashboard, users, i18n, theme, typed
-API client.
+`web/` is generated, not shipped: this repository has no `web/` directory.
+Run one command and the whole setup appears — home page, documentation,
+sign-in, dashboard, users, i18n, theme, typed API client. Delete it and run the
+command again to start over.
 
 ```bash
 omega web:nuxt                    # Nuxt 4 (SPA) + shadcn-vue
@@ -909,10 +1044,11 @@ to let a stack ship its own copy of the client.
 
 ## The Nuxt frontend
 
-The repository carries a Nuxt 4 application that consumes the API — `web/`. It
-is separate from the Go binary: Omega serves JSON only.
+`omega web:nuxt` writes a Nuxt 4 application that consumes the API into
+`web/` (or `--dir`). It is separate from the Go binary: Omega serves JSON only.
 
 ```bash
+omega web:nuxt --install
 cd web
 bun install
 bun run dev          # http://localhost:5173
@@ -932,7 +1068,7 @@ a browser.
 | Own components | 17 files in `web/app/components/ui`, no UI dependency |
 | `useAsyncData` | caching and loading states, supplied by Nuxt |
 | Own i18n | a 50-line composable — English, French, Spanish |
-| lucide-vue-next | the icons, tree-shaken |
+| `@lucide/vue` | the icons, tree-shaken |
 
 Overlays lean on the native `<dialog>` element: focus trapping and backdrop
 handled by the browser, without a library.
@@ -1074,15 +1210,34 @@ own. Eight tools:
 The protocol is implemented by hand in `internal/mcp`: no extra dependency
 enters a project built on the framework.
 
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | packages, import rules, request lifecycle, discovery, auth, queue and scheduler, deployment topology |
+| [docs/operations/deploy-rollback.md](docs/operations/deploy-rollback.md) | deploying a release and rolling it back |
+| [docs/operations/backup-restore.md](docs/operations/backup-restore.md) | backing up and restoring the database and the storage volume |
+| [docs/operations/incident.md](docs/operations/incident.md) | incident response procedure |
+| [docs/operations/alerts.md](docs/operations/alerts.md) | the alerts, what they mean and what to do |
+| [docs/security/permissions.md](docs/security/permissions.md) | abilities, roles and who may do what |
+| [docs/api/openapi.json](docs/api/openapi.json) | a snapshot of the generated OpenAPI document |
+| [SECURITY.md](SECURITY.md) | how to report a vulnerability (in French) |
+| [CHANGELOG.md](CHANGELOG.md) | what changed in each release |
+
 ## Contributing
 
 Contributions are welcome — fixes, tests, translations, database drivers.
 
 ```bash
-go test ./...          # the full suite
-go test -race ./...    # with the race detector
+gofmt -l .                                   # must print nothing
 go vet ./...
+go test ./... -race                          # the full suite, as the CI runs it
+go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 ```
+
+`omega test` runs `go test ./...` without the race detector; prefer the
+command above before opening a pull request. Security issues go through
+[SECURITY.md](SECURITY.md), never a public issue.
 
 Two conventions are worth knowing before opening a pull request:
 
@@ -1091,8 +1246,9 @@ Two conventions are worth knowing before opening a pull request:
 - **One defect, one test.** Every fix arrives with a test that fails without it.
 
 Tests that reach unexported identifiers live next to the code they test, under
-the `_internal_test.go` suffix. The others are in `tests/unit` and
-`tests/integration`.
+the `_internal_test.go` suffix. The others are in `tests/unit`,
+`tests/integration`, `tests/arch` (the import rules) and `tests/generators`
+(the `make:*` output compiles).
 
 ## Licence
 
