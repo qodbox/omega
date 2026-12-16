@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# Par defaut, le GITHUB_TOKEN n'a aucun droit ; chaque job demande seulement
+# la lecture du depot. Aucun job ne pousse, ne commente ni ne publie.
+permissions: {}
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -15,9 +19,15 @@ env:
 jobs:
   go:
     name: Go
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Le jeton n'est pas laisse dans .git/config : aucune etape suivante
+          # (script d'installation, artefact) ne peut le relire.
+          persist-credentials: false
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -39,6 +49,10 @@ jobs:
       - name: Build
         run: go build ./...
 
+      # Les licences tierces livrées dans l'image doivent suivre go.mod.
+      - name: Third-party notices
+        run: go run ./scripts/notices --check
+
       - name: Tests
         run: go test ./... -race -coverprofile=coverage.out -covermode=atomic -coverpkg=./...
 
@@ -52,9 +66,15 @@ jobs:
 
   vulnerabilities:
     name: Avis de securite
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Le jeton n'est pas laisse dans .git/config : aucune etape suivante
+          # (script d'installation, artefact) ne peut le relire.
+          persist-credentials: false
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -64,15 +84,20 @@ jobs:
       # govulncheck ne signale que ce que le code appelle reellement, donc il ne
       # bruite pas sur une dependance vulnerable mais inutilisee. Zero au moment
       # de ce commit : l'etape bloque la fusion plutot que de constater apres coup.
+      # Version epinglee : une nouvelle version de l'outil ne change pas le
+      # resultat de la CI sans commit.
       - name: Dependances et bibliotheque standard
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   postgres:
     name: Go on PostgreSQL
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17-alpine
+        # Meme image que compose.yaml, epinglee par digest.
+        image: postgres:17.12-alpine@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
         env:
           POSTGRES_DB: omega
           POSTGRES_USER: omega
@@ -83,6 +108,18 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      mysql:
+        # MySQL 8.4 LTS, epingle par digest : les tests multi-moteurs creent
+        # leur propre base et la suppriment a la fin.
+        image: mysql:8.4.13@sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -psecret"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
     env:
       DB_CONNECTION: postgres
       DB_HOST: 127.0.0.1
@@ -93,6 +130,10 @@ jobs:
       DB_SSLMODE: disable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Le jeton n'est pas laisse dans .git/config : aucune etape suivante
+          # (script d'installation, artefact) ne peut le relire.
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
@@ -106,15 +147,23 @@ jobs:
           go run ./cmd/omega migrate:reset
           go run ./cmd/omega migrate
 
-      # Row locks, SKIP LOCKED, advisory locks and transactional DDL only exist
-      # on the real engine: these tests skip without the DSN.
-      - name: Queue, scheduler and migrations on PostgreSQL
+      # Verrous de lignes, SKIP LOCKED, verrous consultatifs, LISTEN/NOTIFY,
+      # RETURNING et DDL transactionnel n'existent que sur le vrai moteur : ces
+      # tests sont sautes sans DSN, ils tournent ici sur PostgreSQL et MySQL.
+      - name: Tests multi-moteurs (PostgreSQL, MySQL)
         env:
           OMEGA_TEST_POSTGRES_DSN: host=127.0.0.1 port=5432 user=omega password=secret dbname=omega sslmode=disable
-        run: go test -race -count=1 ./internal/queue/... ./internal/scheduler/... ./internal/database/...
+          OMEGA_TEST_MYSQL_DSN: root:secret@tcp(127.0.0.1:3306)/
+        run: >-
+          go test -race -count=1
+          ./internal/queue/... ./internal/scheduler/... ./internal/database/...
+          ./internal/audit/... ./internal/broadcast/... ./internal/ratelimit/...
+          ./app/services/... ./tests/integration/...
 
   web:
     name: Interface (${{ matrix.stack }})
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -122,6 +171,10 @@ jobs:
         stack: [nuxt, react, next]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Le jeton n'est pas laisse dans .git/config : aucune etape suivante
+          # (script d'installation, artefact) ne peut le relire.
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
@@ -133,8 +186,13 @@ jobs:
         with:
           bun-version: latest
 
+      # La valeur de la matrice passe par l'environnement, pas par une
+      # expression ${{ }} dans le script : le script reste du Bash valide
+      # (analysable par semgrep) et rien n'est interpole dans le shell.
       - name: Scaffold the frontend
-        run: go run ./cmd/omega web:${{ matrix.stack }}
+        env:
+          STACK: ${{ matrix.stack }}
+        run: go run ./cmd/omega "web:${STACK}"
 
       - name: Install
         working-directory: web
@@ -154,9 +212,15 @@ jobs:
 
   docker:
     name: Image
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Le jeton n'est pas laisse dans .git/config : aucune etape suivante
+          # (script d'installation, artefact) ne peut le relire.
+          persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -165,6 +229,9 @@ jobs:
           push: false
           load: true
           tags: omega:ci
+          # Le commit construit, pose comme label de revision de l'image.
+          build-args: |
+            COMMIT=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

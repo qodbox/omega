@@ -1,11 +1,23 @@
 name: omega
 
 x-omega: &omega
-  image: omega:latest
-  build: .
+  # One image per commit: build it with `COMMIT=$(git rev-parse HEAD)` and
+  # `OMEGA_TAG=sha-$(git rev-parse --short=12 HEAD)` (docs/operations/deploy-rollback.md),
+  # so a rollback is `OMEGA_TAG=<previous> docker compose up -d`. Without
+  # OMEGA_TAG the image is omega:latest.
+  image: omega:${OMEGA_TAG:-latest}
+  build:
+    context: .
+    args:
+      # Set as the image's org.opencontainers.image.revision label.
+      COMMIT: ${COMMIT:-dev}
   restart: unless-stopped
+  # No secret has a default: compose refuses to start without AUTH_SECRET and
+  # POSTGRES_PASSWORD in the environment.
   environment:
     APP_ENV: production
+    # A dev shell environment must not turn debugging on in production.
+    APP_DEBUG: "false"
     APP_HOST: 0.0.0.0
     APP_PORT: 3000
     AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET, for example with openssl rand -base64 48}
@@ -29,11 +41,22 @@ services:
     <<: *omega
     restart: "no"
     command: ["migrate"]
+    # The image's HEALTHCHECK probes the HTTP API, which only `serve` runs.
+    healthcheck:
+      disable: true
 
   api:
     <<: *omega
     ports:
       - "${APP_PORT:-3000}:3000"
+    # The image's HEALTHCHECK (`omega health`, GET /api/health on the loopback),
+    # spelled out so `docker compose ps` shows the state of the API.
+    healthcheck:
+      test: ["CMD", "/omega", "health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     depends_on:
       postgres:
         condition: service_healthy
@@ -43,6 +66,9 @@ services:
   worker:
     <<: *omega
     command: ["queue:work", "--concurrency", "4"]
+    # No HTTP listener here: the image's HEALTHCHECK (GET /api/health) does not apply.
+    healthcheck:
+      disable: true
     # Above queue.shutdown_timeout (30s): running jobs finish, or are put back,
     # before Docker sends SIGKILL.
     stop_grace_period: 45s
@@ -55,6 +81,9 @@ services:
   scheduler:
     <<: *omega
     command: ["schedule:run"]
+    # No HTTP listener here: the image's HEALTHCHECK (GET /api/health) does not apply.
+    healthcheck:
+      disable: true
     # Replicas are safe: each task slot runs once (schedule_locks).
     stop_grace_period: 45s
     depends_on:
@@ -64,14 +93,44 @@ services:
         condition: service_completed_successfully
 
   postgres:
-    image: postgres:17-alpine
+    # Pinned by digest (postgres:17.12-alpine, multi-arch index): a retagged
+    # image cannot slip in. Bump the tag and the digest together
+    # (docker buildx imagetools inspect postgres:<tag>), like the Dockerfile.
+    image: postgres:17.12-alpine@sha256:af0fdbc877fc571fd90e131fc083cd84b6ab35e2123a34192592c016cffb8428
     restart: unless-stopped
+    # Continuous WAL archiving (docs/operations/backup-restore.md): every
+    # finished WAL segment, and at least one every 5 minutes (archive_timeout),
+    # is copied to the postgres-wal volume. With a nightly base backup this
+    # bounds the loss to 5 minutes; copy the volume off the host on the same
+    # schedule, since a local archive does not survive the loss of the host.
+    # The entrypoint starts as root: it hands the archive volume to postgres
+    # (a fresh named volume is owned by root), then the stock entrypoint drops
+    # privileges as usual.
+    entrypoint:
+      - sh
+      - -c
+      - chown postgres:postgres /var/lib/postgresql/wal-archive && exec docker-entrypoint.sh "$$@"
+      - postgres-entrypoint
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      # Never overwrite a segment already archived: a failure is retried by
+      # PostgreSQL and shows in pg_stat_archiver.failed_count
+      # (docs/operations/alerts.md).
+      - archive_command=test ! -f /var/lib/postgresql/wal-archive/%f && cp %p /var/lib/postgresql/wal-archive/%f
+      - -c
+      - archive_timeout=300
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-omega}
       POSTGRES_USER: ${POSTGRES_USER:-omega}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
     volumes:
       - postgres:/var/lib/postgresql/data
+      - postgres-wal:/var/lib/postgresql/wal-archive
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-omega} -d ${POSTGRES_DB:-omega}"]
       interval: 5s
@@ -80,4 +139,5 @@ services:
 
 volumes:
   postgres:
+  postgres-wal:
   files:

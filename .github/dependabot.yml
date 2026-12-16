@@ -1,0 +1,66 @@
+# Mises a jour hebdomadaires des dependances, groupees : une seule pull request
+# a la fois par ecosysteme (les mises a jour de securite arrivent a part, des
+# leur publication). Chaque pull request passe par la CI comme tout autre
+# changement ; rien n'est fusionne automatiquement. Une nouvelle version n'est
+# proposee qu'apres 7 jours.
+#
+# Pas d'ecosysteme npm/bun : le depot n'a pas de web/ (il est genere par
+# `omega web:*` a partir des modeles de cmd/omega/webkit/).
+version: 2
+
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build(go)"
+    groups:
+      go:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "ci"
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Image de base du Dockerfile (epinglee par tag et digest : Dependabot met
+  # a jour les deux). Le go de go.mod se monte a la main avec l'image golang.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "build(docker)"
+    groups:
+      docker:
+        patterns: ["*"]
+
+  # Image PostgreSQL de compose.yaml.
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "build(docker)"
+    groups:
+      compose:
+        patterns: ["*"]

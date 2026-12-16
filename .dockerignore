@@ -11,3 +11,6 @@ database/*.db-wal
 storage
 .env
 *.log
+.claude
+.env.*
+coverage.out

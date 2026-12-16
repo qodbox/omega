@@ -1,5 +1,7 @@
 # Environment
 .env
+.env.*
+!.env.example
 
 # Build artefacts
 /bin/
@@ -10,6 +12,10 @@ coverage.out
 /database/*.db
 *.db-shm
 *.db-wal
+/database/*.migrate.lock
+
+# Local storage disk (STORAGE_ROOT defaults to storage/app)
+/storage/app/
 
 # Dependencies
 /.claude/
