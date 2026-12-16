@@ -16,9 +16,13 @@ RUN CGO_ENABLED=0 go build \
       -ldflags='-s -w' \
       -o /omega ./cmd/omega
 
+# /tmp: a scratch image has none, yet SQLite needs a writable temporary
+# directory (table rebuilds in migrations, large sorts: SQLITE_IOERR_GETTEMPPATH
+# otherwise), and so do Go's os.TempDir users (multipart uploads).
 RUN adduser -D -u 10001 omega \
- && mkdir -p /data/database /data/storage/app \
- && chown -R 10001:10001 /data
+ && mkdir -p /data/database /data/storage/app /data/tmp \
+ && chown -R 10001:10001 /data \
+ && chmod 1777 /data/tmp
 
 
 FROM scratch AS api
@@ -37,6 +41,7 @@ COPY --from=build /src/config /config
 COPY --from=build /src/LICENSE /src/THIRD_PARTY_NOTICES /licenses/
 COPY --from=build --chown=10001:10001 /data/database /database
 COPY --from=build --chown=10001:10001 /data/storage /storage
+COPY --from=build --chown=10001:10001 --chmod=1777 /data/tmp /tmp
 
 # Numeric, so the runtime needs no passwd lookup (the omega user of /etc/passwd).
 USER 10001:10001
