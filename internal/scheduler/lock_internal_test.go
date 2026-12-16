@@ -16,8 +16,8 @@ import (
 	"github.com/rs/zerolog"
 	"gorm.io/gorm"
 
-	"omega/app/models"
 	"omega/internal/database"
+	"omega/internal/database/dbtest"
 )
 
 func eachEngine(t *testing.T, test func(t *testing.T, db *gorm.DB)) {
@@ -38,7 +38,7 @@ func eachEngine(t *testing.T, test func(t *testing.T, db *gorm.DB)) {
 
 	if dsn := os.Getenv(database.MySQLTestEnv); dsn != "" {
 		t.Run("mysql", func(t *testing.T) {
-			db, drop, err := openMySQLDatabase(dsn, fmt.Sprintf("sched_test_%d", time.Now().UnixNano()))
+			db, drop, err := dbtest.OpenMySQLDatabase(dsn, fmt.Sprintf("sched_test_%d", time.Now().UnixNano()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -58,7 +58,7 @@ func eachEngine(t *testing.T, test func(t *testing.T, db *gorm.DB)) {
 		if len(schema) > 60 {
 			schema = schema[:60]
 		}
-		db, drop, err := openPostgresSchema(dsn, schema)
+		db, drop, err := dbtest.OpenPostgresSchema(dsn, schema)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -70,7 +70,7 @@ func eachEngine(t *testing.T, test func(t *testing.T, db *gorm.DB)) {
 
 func migrateLocks(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	if err := db.AutoMigrate(&models.ScheduleLock{}); err != nil {
+	if err := db.AutoMigrate(&ScheduleLock{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -148,7 +148,7 @@ func TestTheLeaseHonoursOverlap(t *testing.T) {
 			t.Fatal("an expired lease still blocks the task")
 		}
 
-		var row models.ScheduleLock
+		var row ScheduleLock
 		if err := db.Where("name = ?", "task").Take(&row).Error; err != nil {
 			t.Fatal(err)
 		}

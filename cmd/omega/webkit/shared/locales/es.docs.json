@@ -232,7 +232,7 @@
         "heading": "Las rutas",
         "c0": "Ruta",
         "c1": "Qué hace",
-        "r0c1": "crear una cuenta, devuelve un par de tokens",
+        "r0c1": "crear una cuenta: 202 sea cual sea la dirección, sin sesión, iniciar sesión después",
         "r1c1": "cambiar credenciales por un par de tokens",
         "r2c1": "gastar un refresh token y obtener uno nuevo",
         "r3c1": "retirar el refresh token",

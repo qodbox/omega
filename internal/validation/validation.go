@@ -1,6 +1,7 @@
 package validation
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -73,14 +74,21 @@ func Struct(value any) error {
 		return nil
 	}
 
+	return fromValidator(err)
+}
+
+// fromValidator turns the validator's answer into an *Error of field
+// messages. errors.As finds the validator's types even when a custom rule or
+// a caller wrapped them; a misuse (a nil or non-struct value) stays an error.
+func fromValidator(err error) error {
 	var invalid *validator.InvalidValidationError
-	if ok := asInvalid(err, &invalid); ok {
+	if errors.As(err, &invalid) {
 		return fmt.Errorf("validation: %w", err)
 	}
 
 	fields := map[string]string{}
 	var failures validator.ValidationErrors
-	if ok := asFailures(err, &failures); ok {
+	if errors.As(err, &failures) {
 		for _, failure := range failures {
 			fields[fieldPath(failure)] = message(failure)
 		}
@@ -129,20 +137,4 @@ func message(failure validator.FieldError) string {
 		}
 		return "This value does not satisfy the " + failure.Tag() + " rule."
 	}
-}
-
-func asInvalid(err error, target **validator.InvalidValidationError) bool {
-	typed, ok := err.(*validator.InvalidValidationError)
-	if ok {
-		*target = typed
-	}
-	return ok
-}
-
-func asFailures(err error, target *validator.ValidationErrors) bool {
-	typed, ok := err.(validator.ValidationErrors)
-	if ok {
-		*target = typed
-	}
-	return ok
 }

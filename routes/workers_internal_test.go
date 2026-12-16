@@ -22,6 +22,8 @@ func bootWorkers(t *testing.T) *omega.App {
 	t.Setenv("DB_SQLITE_PATH", filepath.Join(t.TempDir(), "workers.db"))
 	t.Setenv("AUTH_SECRET", "a-workers-test-secret-long-enough-to-sign")
 	t.Setenv("APP_ENV", "testing")
+	// The storage disk would otherwise be created inside the repository.
+	t.Setenv("STORAGE_ROOT", filepath.Join(t.TempDir(), "storage"))
 	t.Setenv("LOG_LEVEL", "error")
 	// Nothing listens there: the rate refresh fails at once, as it may in
 	// production, and the task must shrug it off.
@@ -66,7 +68,9 @@ func TestEveryScheduledTaskRuns(t *testing.T) {
 	}
 
 	var metrics bytes.Buffer
-	app.Queue.WriteMetrics(&metrics)
+	if err := app.Queue.WriteMetrics(&metrics); err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(app.Metrics.Render(), `omega_queue_jobs{status="pending"} 1`) {
 		t.Errorf("the queue depth is missing from /metrics")
 	}

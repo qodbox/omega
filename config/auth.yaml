@@ -8,6 +8,16 @@
 # shorter than 32 bytes (outside APP_ENV=testing). openssl rand -base64 48
 secret: ${AUTH_SECRET:-}
 
+# Rotating the secret: put the old value here and the new one in AUTH_SECRET.
+# Tokens signed with the old secret keep working (nothing new is signed with
+# it) until they expire; then remove it. Same strength rule as the secret.
+previous_secret: ${AUTH_SECRET_PREVIOUS:-}
+
+# Signed into every token (iss) and required on every token read, so a token
+# minted by another service that shares the secret is refused. Changing it
+# signs everyone out.
+issuer: ${AUTH_ISSUER:-omega}
+
 # How long an access token is honoured. Short: signing out everywhere and a
 # password change refuse it at once (token version), but a stolen one that
 # nobody revokes lives this long.
@@ -16,12 +26,32 @@ access_ttl: ${AUTH_ACCESS_TTL:-15m}
 # How long a refresh token stays valid. It is revocable, so it can be long.
 refresh_ttl: ${AUTH_REFRESH_TTL:-720h}
 
+# The absolute lifetime of one login, rotations included: past it the refresh
+# token is refused and the holder signs in again, however often it refreshed.
+# Each rotation otherwise opens a new refresh_ttl window and a session kept
+# warm would never end. Negative turns the cap off.
+max_session: ${AUTH_MAX_SESSION:-2160h}
+
 # A refresh token is single-use. Presenting one that was already rotated is
 # treated as theft: the whole login (every token rotated from the same sign-in)
 # is revoked and a security warning is logged. The grace tolerates two tabs
 # racing to refresh with the same cookie: inside it a replay is refused but
 # revokes nothing. 0s is strict.
 reuse_grace: ${AUTH_REUSE_GRACE:-0s}
+
+# A deleted account is soft-deleted: the row stays so that what references it
+# still holds. This many days after the deletion, the daily
+# anonymize-deleted-users task overwrites its name and address, empties its
+# password hash, deletes its refresh tokens and strips its audit entries of
+# client addresses and recorded values. 0 turns the task off (then erase by
+# hand, see docs/security/personal-data.md).
+anonymize_after_days: ${AUTH_ANONYMIZE_AFTER_DAYS:-30}
+
+# Least time POST /auth/register takes, whether the address is free or taken:
+# creating an account does more work than refusing one quietly, and the floor
+# hides the difference. Keep it above the slowest account creation; 0 turns it
+# off.
+register_floor: ${AUTH_REGISTER_FLOOR:-750ms}
 
 # The cookie transport. On, POST /api/auth/login, /register, /refresh and the
 # OAuth callback answer with HttpOnly cookies (omega_access, omega_refresh)

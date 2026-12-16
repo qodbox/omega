@@ -70,15 +70,9 @@ type tokenRow struct {
 }
 
 func (s *gormStore) Consume(id string, now time.Time) (string, time.Time, error) {
-	// One conditional UPDATE: of two requests racing with the same token, only
-	// one sees a row affected.
-	spent := s.db.Table(TokenTable).
-		Where("id = ? AND used_at IS NULL AND expires_at > ?", id, now).
-		Update("used_at", now)
-	if spent.Error != nil {
-		return "", time.Time{}, spent.Error
-	}
-
+	// The family is read before the token is spent: once spent, a racing
+	// loser may revoke the whole family, row included, and the winner must
+	// not lose the family it just rotated out of.
 	var row tokenRow
 	err := s.db.Table(TokenTable).Select("family", "used_at").
 		Where("id = ? AND expires_at > ?", id, now).Take(&row).Error
@@ -88,20 +82,48 @@ func (s *gormStore) Consume(id string, now time.Time) (string, time.Time, error)
 	if err != nil {
 		return "", time.Time{}, err
 	}
-
 	family := row.Family
 	if family == "" {
 		family = id
+	}
+
+	// One conditional UPDATE: of two requests racing with the same token, only
+	// one sees a row affected.
+	spent := s.db.Table(TokenTable).
+		Where("id = ? AND used_at IS NULL AND expires_at > ?", id, now).
+		Update("used_at", now)
+	if spent.Error != nil {
+		return "", time.Time{}, spent.Error
 	}
 	if spent.RowsAffected == 1 {
 		return family, time.Time{}, nil
 	}
 
-	var usedAt time.Time
-	if row.UsedAt != nil {
-		usedAt = *row.UsedAt
+	// Lost: read when the winner spent it. Gone altogether means the family
+	// was revoked meanwhile.
+	var used tokenRow
+	err = s.db.Table(TokenTable).Select("family", "used_at").Where("id = ?", id).Take(&used).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", time.Time{}, ErrUnknownToken
+	}
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	usedAt := now
+	if used.UsedAt != nil {
+		usedAt = *used.UsedAt
 	}
 	return family, usedAt, ErrReused
+}
+
+// LiveFamily reports whether a login family still holds an unexpired refresh
+// token, spent or not: a family that was revoked holds none.
+func (s *gormStore) LiveFamily(family string, now time.Time) (bool, error) {
+	var count int64
+	err := s.db.Table(TokenTable).
+		Where("(family = ? OR id = ?) AND expires_at > ?", family, family, now).
+		Limit(1).Count(&count).Error
+	return count > 0, err
 }
 
 func (s *gormStore) Revoke(id string) error {

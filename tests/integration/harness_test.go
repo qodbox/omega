@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/bcrypt"
@@ -22,6 +24,22 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 )
+
+// sendCookies writes the jar as the request's Cookie header, the way a browser
+// sends it back: name=value pairs only, since Secure, HttpOnly and SameSite
+// are attributes the server sets in Set-Cookie and a client never sends.
+// Sorted so a request is the same from one run to the next.
+func sendCookies(request *http.Request, jar map[string]string) {
+	if len(jar) == 0 {
+		return
+	}
+	pairs := make([]string, 0, len(jar))
+	for name, value := range jar {
+		pairs = append(pairs, name+"="+value)
+	}
+	sort.Strings(pairs)
+	request.Header.Set("Cookie", strings.Join(pairs, "; "))
+}
 
 type server struct {
 	app   *omega.App
@@ -65,6 +83,9 @@ func bootWith(t *testing.T, env map[string]string) *server {
 	t.Setenv("APP_ENV", "testing")
 	t.Setenv("LOG_LEVEL", "error")
 	t.Setenv("RATELIMIT_MAX", "0")
+	// Registration is padded in production; the tests that check the floor
+	// set it back through bootWith.
+	t.Setenv("AUTH_REGISTER_FLOOR", "0s")
 	for name, value := range env {
 		t.Setenv(name, value)
 	}
@@ -128,9 +149,7 @@ func (s *server) do(method, path string, payload any) response {
 		request.Header.Set("Authorization", "Bearer "+s.token)
 	}
 	if s.cookies {
-		for name, value := range s.jar {
-			request.AddCookie(&http.Cookie{Name: name, Value: value})
-		}
+		sendCookies(request, s.jar)
 		if s.csrf && s.jar["omega_csrf"] != "" {
 			request.Header.Set("X-CSRF-Token", s.jar["omega_csrf"])
 		}
@@ -143,7 +162,7 @@ func (s *server) do(method, path string, payload any) response {
 	if err != nil {
 		s.t.Fatalf("%s %s: %v", method, path, err)
 	}
-	defer result.Body.Close()
+	defer func() { _ = result.Body.Close() }()
 
 	if s.cookies {
 		if s.jar == nil {
@@ -180,14 +199,28 @@ func (s *server) patch(path string, payload any) response {
 	return s.do(http.MethodPatch, path, payload)
 }
 
+// signUp registers an account and signs it in: register opens no session
+// (it answers 202 whatever the address), so the session, the user and the
+// tokens come from the login that follows. A register refused (422, 429) is
+// returned as is.
 func (s *server) signUp(email string) response {
 	answer := s.post("/api/auth/register", map[string]any{
-		"name": "Integration", "email": email, "password": "correct-horse-battery",
+		"name": "Integration", "email": email, "password": password,
 	})
-	if tokens, ok := answer.body["tokens"].(map[string]any); ok {
+	if answer.status != http.StatusAccepted {
+		return answer
+	}
+	return s.signIn(email)
+}
+
+// signIn logs an account signed up with the shared password in and keeps
+// its access token.
+func (s *server) signIn(email string) response {
+	login := s.post("/api/auth/login", map[string]any{"email": email, "password": password})
+	if tokens, ok := login.body["tokens"].(map[string]any); ok {
 		s.token, _ = tokens["access_token"].(string)
 	}
-	return answer
+	return login
 }
 
 func (s *server) signUpAdmin(email string) response {

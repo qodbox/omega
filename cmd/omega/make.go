@@ -1,14 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"embed"
 	"fmt"
 	"go/format"
 	"os"
 	"path/filepath"
 	"strings"
-	"text/template"
 	"time"
 	"unicode"
 
@@ -18,6 +16,14 @@ import (
 
 //go:embed stubs/*.stub
 var stubs embed.FS
+
+// The generators (make:*, web:*) write the developer's own sources: the
+// developer's account reads and writes them, the group may enter the
+// directories, nobody else gets access. Git records only the executable bit.
+const (
+	generatedDirMode  os.FileMode = 0o750
+	generatedFileMode os.FileMode = 0o600
+)
 
 type generator struct {
 	name  string
@@ -206,6 +212,9 @@ func makeCommand(gen generator) *cobra.Command {
 		Short: gen.short,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := checkName(args[0]); err != nil {
+				return err
+			}
 			n := parseNames(args[0])
 
 			if scaffolds && (all || resource) {
@@ -216,27 +225,12 @@ func makeCommand(gen generator) *cobra.Command {
 				return err
 			}
 
-			if gen.name == "model" || migration {
-				if err := generate("migration_create", migrationPath(n, "create_"+n.Plural+"_table"), n, force); err != nil {
-					return err
-				}
-			}
-			if controller {
-				if err := generate("controller", filepath.Join("app", "controllers", n.Snake, "controller.go"), n, force); err != nil {
-					return err
-				}
-			}
-			if seeder {
-				if err := generate("seed", filepath.Join("database", "seeds", n.Snake+"_seed.go"), n, force); err != nil {
-					return err
-				}
-			}
-			if factory {
-				if err := generate("factory", filepath.Join("database", "factories", n.Snake+"_factory.go"), n, force); err != nil {
-					return err
-				}
-			}
-			return nil
+			return generateCompanions(n, force, []companion{
+				{gen.name == "model" || migration, "migration_create", migrationPath(n, "create_"+n.Plural+"_table")},
+				{controller, "controller", filepath.Join("app", "controllers", n.Snake, "controller.go")},
+				{seeder, "seed", filepath.Join("database", "seeds", n.Snake+"_seed.go")},
+				{factory, "factory", filepath.Join("database", "factories", n.Snake+"_factory.go")},
+			})
 		},
 	}
 
@@ -254,6 +248,26 @@ func makeCommand(gen generator) *cobra.Command {
 	return cmd
 }
 
+// companion is a file make:model writes next to the model when asked.
+type companion struct {
+	wanted     bool
+	stub, dest string
+}
+
+// generateCompanions writes the wanted companions in order and stops at the
+// first failure.
+func generateCompanions(n names, force bool, companions []companion) error {
+	for _, c := range companions {
+		if !c.wanted {
+			continue
+		}
+		if err := generate(c.stub, c.dest, n, force); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func makeMigrationCommand() *cobra.Command {
 	var force bool
 
@@ -263,17 +277,41 @@ func makeMigrationCommand() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			raw := args[0]
+			if err := checkName(raw); err != nil {
+				return err
+			}
 			n := parseNames(raw)
 			return generate("migration", migrationPath(n, toSnake(raw)), n, force)
 		},
 	}
 
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "overwrite an existing file")
+	cmd.Flags().BoolVar(&force, "force", false, "overwrite an existing file")
 	return cmd
 }
 
 func migrationPath(n names, slug string) string {
 	return filepath.Join("database", "migrations", n.Timestamp+"_"+slug+".go")
+}
+
+// render fills the {{.Field}} placeholders of a stub with the names. Stubs
+// only ever substitute names, so a plain replacer does it: no template engine,
+// nothing a name could execute. A placeholder left over (a typo in a stub)
+// fails instead of reaching the generated file.
+func render(stub string, raw []byte, n names) ([]byte, error) {
+	out := strings.NewReplacer(
+		"{{.Name}}", n.Name,
+		"{{.Var}}", n.Var,
+		"{{.Snake}}", n.Snake,
+		"{{.Plural}}", n.Plural,
+		"{{.Title}}", n.Title,
+		"{{.Timestamp}}", n.Timestamp,
+		"{{.Package}}", n.Package,
+	).Replace(string(raw))
+	if at := strings.Index(out, "{{"); at >= 0 {
+		end := min(at+24, len(out))
+		return nil, fmt.Errorf("render stub %q: unknown placeholder near %q", stub, out[at:end])
+	}
+	return []byte(out), nil
 }
 
 func generate(stub, dest string, n names, force bool) error {
@@ -286,19 +324,12 @@ func generate(stub, dest string, n names, force bool) error {
 		return fmt.Errorf("unknown stub %q: %w", stub, err)
 	}
 
-	tmpl, err := template.New(stub).Parse(string(raw))
-	if err != nil {
-		return fmt.Errorf("parse stub %q: %w", stub, err)
-	}
-
 	n.Package = filepath.Base(filepath.Dir(dest))
 
-	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, n); err != nil {
-		return fmt.Errorf("render stub %q: %w", stub, err)
+	out, err := render(stub, raw, n)
+	if err != nil {
+		return err
 	}
-
-	out := buf.Bytes()
 	if strings.HasSuffix(dest, ".go") {
 		formatted, err := format.Source(out)
 		if err != nil {
@@ -307,14 +338,37 @@ func generate(stub, dest string, n names, force bool) error {
 		out = formatted
 	}
 
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dest), generatedDirMode); err != nil {
 		return err
 	}
-	if err := os.WriteFile(dest, out, 0o644); err != nil {
+	if err := os.WriteFile(dest, out, generatedFileMode); err != nil {
 		return err
 	}
 
 	fmt.Println("created", dest)
+	return nil
+}
+
+// checkName accepts a generator name made of ASCII letters and digits, with
+// '_', '-', '.' or ' ' between words, starting with a letter. Every value the
+// stubs receive (names) is derived from it, so the generated Go source can
+// only hold identifiers, and the destination path a plain file name: no
+// quote, brace, slash or ".." can reach a template or a path.
+func checkName(raw string) error {
+	invalid := fmt.Errorf("make: name %q: use letters and digits, with '_', '-', '.' or ' ' between words, starting with a letter", raw)
+	if raw == "" || len(raw) > 128 {
+		return invalid
+	}
+	for i, r := range raw {
+		letter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		switch {
+		case i == 0 && !letter:
+			return invalid
+		case letter, r >= '0' && r <= '9', r == '_', r == '-', r == '.', r == ' ':
+		default:
+			return invalid
+		}
+	}
 	return nil
 }
 

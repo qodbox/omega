@@ -94,16 +94,29 @@ func (m *Mailer) smtp(message Message) error {
 	if err != nil {
 		return err
 	}
+	// The dial timeout only bounds the connection: a relay that accepts and
+	// then stalls would hold the caller (a queue worker) forever. The whole
+	// conversation gets a deadline.
+	if err := connection.SetDeadline(time.Now().Add(exchangeBudget * m.cfg.Timeout)); err != nil {
+		_ = connection.Close()
+		return err
+	}
 
 	client, err := smtp.NewClient(connection, m.cfg.Host)
 	if err != nil {
-		connection.Close()
+		_ = connection.Close()
 		return err
 	}
-	defer client.Quit()
+	// Quit fails when the exchange already failed; the error that matters is
+	// the one returned below. Close releases the connection either way.
+	defer func() {
+		if quitErr := client.Quit(); quitErr != nil {
+			_ = client.Close()
+		}
+	}()
 
 	if ok, _ := client.Extension("STARTTLS"); ok {
-		if err := client.StartTLS(&tls.Config{ServerName: m.cfg.Host}); err != nil {
+		if err := client.StartTLS(tlsConfig(m.cfg.Host)); err != nil {
 			return err
 		}
 	}
@@ -132,6 +145,16 @@ func (m *Mailer) smtp(message Message) error {
 		return err
 	}
 	return writer.Close()
+}
+
+// exchangeBudget is how many Timeouts a whole SMTP exchange may take, from
+// the greeting to the end of DATA.
+const exchangeBudget = 3
+
+// tlsConfig is the STARTTLS configuration: the relay's certificate is checked
+// against its host name, and nothing older than TLS 1.2 is negotiated.
+func tlsConfig(host string) *tls.Config {
+	return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 }
 
 func compose(message Message) string {

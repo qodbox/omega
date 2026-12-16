@@ -25,6 +25,7 @@ func TestCorsOriginsComeFromTheConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("requete: %v", err)
 	}
+	defer func() { _ = response.Body.Close() }()
 
 	if got := response.Header.Get("Access-Control-Allow-Origin"); got != "https://console.dinasa.ht" {
 		t.Fatalf("Allow-Origin = %q — CORS_ORIGINS n'est pas pris en compte", got)

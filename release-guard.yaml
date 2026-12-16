@@ -1,0 +1,35 @@
+# Release Guard configuration. Schema: schemas/release-guard.schema.json
+# (release-guard policy validate)
+version: 1
+
+project:
+  name: "omega"
+
+profile: production
+
+# Paths excluded from discovery and from findings (glob, ** supported).
+exclude:
+  # Vendored, minified third-party bundles served by the API docs pages
+  # (GraphiQL, Swagger UI, React): not our code, updated as whole files.
+  - "internal/api/assets/**"
+  - "**/*.min.js"
+  - "**/*.min.css"
+  # Starter kits that `omega web:<stack>` copies into a new project. They are
+  # never built nor served by Omega; the project that receives them installs
+  # and audits its own dependencies (and commits its own lockfile).
+  - "cmd/omega/webkit/**"
+
+audits:
+  include: []
+  exclude: []
+  mandatory: []
+
+tools:
+  disabled: []
+  timeout: 10m
+
+reports:
+  formats: [md, json, html]
+
+# Only false positives checked by hand in the code. No accepted risk.
+exceptions: []

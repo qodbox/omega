@@ -69,8 +69,10 @@ SERVICES
   omega.Remember("key", 5*time.Minute, build)
   omega.Storage().PutBytes(name, bytes)
   omega.Mail().Send(omega.Message{To: []string{...}, Subject: "..."})
-  omega.Broadcast().Publish("channel", "event", data)
-  omega.Notify(ctx, notifications.Welcome{To: email, Name: name})
+  omega.Broadcast().Publish(policies.UserChannel(user.ID), "event", data)
+  omega.Notify(ctx, notifications.Welcome{UserID: user.ID, To: email, Name: name})
+  Broadcast to an account on policies.UserChannel(id) (users.<id>), never a
+  hand-built or shared channel name: only that account may listen to it.
   Handlers, listeners and the schedule are registered in routes/workers.go.
 
 AUTH
@@ -203,7 +205,15 @@ func Search(root, term string, limit int) (string, error) {
 	var out strings.Builder
 	matches := 0
 
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+	// The walk and every read go through an os.Root: a symbolic link in the
+	// project that leads elsewhere (a home directory, /etc) is not followed.
+	project, err := os.OpenRoot(root)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = project.Close() }()
+
+	err = fs.WalkDir(project.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || matches >= limit {
 			return nil
 		}
@@ -224,11 +234,11 @@ func Search(root, term string, limit int) (string, error) {
 			return nil
 		}
 
-		raw, err := os.ReadFile(path)
+		raw, err := project.ReadFile(path)
 		if err != nil {
 			return nil
 		}
-		relative, _ := filepath.Rel(root, path)
+		relative := filepath.FromSlash(path)
 		for number, line := range strings.Split(string(raw), "\n") {
 			if !strings.Contains(strings.ToLower(line), needle) {
 				continue
@@ -274,7 +284,19 @@ func Read(root, name string) (string, error) {
 		return "", fmt.Errorf("%s is outside the project", name)
 	}
 
-	raw, err := os.ReadFile(target)
+	// The checks above give a precise refusal; the read itself goes through
+	// an os.Root, so it cannot leave the project even if a link is swapped
+	// in between.
+	relative, err := filepath.Rel(realBase, target)
+	if err != nil {
+		return "", fmt.Errorf("%s is outside the project", name)
+	}
+	project, err := os.OpenRoot(realBase)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = project.Close() }()
+	raw, err := project.ReadFile(relative)
 	if err != nil {
 		return "", err
 	}

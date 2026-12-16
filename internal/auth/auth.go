@@ -4,11 +4,14 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/golang-jwt/jwt/v5"
+
+	"omega/internal/audit"
 )
 
 const (
@@ -41,11 +44,29 @@ type Roled interface {
 }
 
 type Config struct {
-	Secret     string
+	Secret string
+
+	// PreviousSecret is the signing secret being rotated out: tokens it signed
+	// are still accepted, new ones are always signed with Secret. Empty
+	// outside a rotation (AUTH_SECRET_PREVIOUS).
+	PreviousSecret string
+
+	// Issuer is signed into every token as iss and required on every token
+	// read. Empty signs and checks no issuer.
+	Issuer string
+
 	AccessTTL  time.Duration
 	RefreshTTL time.Duration
-	Loader     Loader
-	Store      Store
+
+	// MaxSession caps how long one login lives, rotations included: past it
+	// the refresh token is refused and the holder signs in again. Each
+	// rotation otherwise restarts a RefreshTTL window, and a session kept warm
+	// would never end. Zero means DefaultMaxSession; negative turns the cap
+	// off.
+	MaxSession time.Duration
+
+	Loader Loader
+	Store  Store
 
 	// Cookies configures the cookie transport. Off by default here; the
 	// application turns it on from config/auth.yaml.
@@ -64,6 +85,10 @@ type Config struct {
 type Guard struct {
 	cfg    Config
 	secret []byte
+
+	// previous is the secret being rotated out (nil outside a rotation): what
+	// it signed is still read, nothing is signed with it.
+	previous []byte
 }
 
 type Tokens struct {
@@ -83,7 +108,14 @@ type Grant struct {
 
 	// Family is the login chain the refresh token joins. Empty starts one.
 	Family string
+
+	// Since is when the family started (the sign-in). Zero means now.
+	Since time.Time
 }
+
+// DefaultMaxSession is the absolute lifetime of a login when the
+// configuration does not set one.
+const DefaultMaxSession = 90 * 24 * time.Hour
 
 func New(cfg Config) *Guard {
 	if cfg.AccessTTL <= 0 {
@@ -92,7 +124,14 @@ func New(cfg Config) *Guard {
 	if cfg.RefreshTTL <= 0 {
 		cfg.RefreshTTL = 30 * 24 * time.Hour
 	}
-	return &Guard{cfg: cfg, secret: []byte(cfg.Secret)}
+	if cfg.MaxSession == 0 {
+		cfg.MaxSession = DefaultMaxSession
+	}
+	guard := &Guard{cfg: cfg, secret: []byte(cfg.Secret)}
+	if previous := strings.TrimSpace(cfg.PreviousSecret); previous != "" && previous != cfg.Secret {
+		guard.previous = []byte(previous)
+	}
+	return guard
 }
 
 // Issue signs a fresh pair, reading the token version through the Loader.
@@ -104,11 +143,25 @@ func (g *Guard) Issue(subject, role string) (Tokens, error) {
 func (g *Guard) IssueGrant(grant Grant) (Tokens, error) {
 	now := time.Now()
 
+	id, err := randomID()
+	if err != nil {
+		return Tokens{}, err
+	}
+	family := grant.Family
+	if family == "" {
+		family = id
+	}
+
+	// The access token names its login family too: once the family is
+	// revoked (sign-out, a replayed refresh token) the access token is
+	// refused on its next request rather than at its expiry.
 	access, err := Sign(g.secret, Claims{
 		Kind:    KindAccess,
 		Role:    grant.Role,
 		Version: grant.Version,
+		Family:  family,
 		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    g.cfg.Issuer,
 			Subject:   grant.Subject,
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(g.cfg.AccessTTL)),
@@ -118,20 +171,29 @@ func (g *Guard) IssueGrant(grant Grant) (Tokens, error) {
 		return Tokens{}, err
 	}
 
-	id, err := randomID()
-	if err != nil {
-		return Tokens{}, err
-	}
-	family := grant.Family
-	if family == "" {
-		family = id
-	}
 	expires := now.Add(g.cfg.RefreshTTL)
 
+	since := grant.Since
+	if since.IsZero() || since.After(now) {
+		since = now
+	}
+	if g.cfg.MaxSession > 0 {
+		end := since.Add(g.cfg.MaxSession)
+		if !end.After(now) {
+			return Tokens{}, ErrExpired
+		}
+		if end.Before(expires) {
+			expires = end
+		}
+	}
+
 	refresh, err := Sign(g.secret, Claims{
-		Kind:   KindRefresh,
-		Family: family,
+		Kind:    KindRefresh,
+		Family:  family,
+		Since:   since.Unix(),
+		Version: grant.Version,
 		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    g.cfg.Issuer,
 			Subject:   grant.Subject,
 			ID:        id,
 			IssuedAt:  jwt.NewNumericDate(now),
@@ -185,58 +247,95 @@ func (g *Guard) RotateGrant(raw, role string, version uint64) (Tokens, error) {
 	})
 }
 
+// ErrRaced refuses a refresh token spent moments ago, inside the reuse grace:
+// two tabs refreshed together and the other one won. The replay gets nothing,
+// but the family survives, and the caller keeps the cookies the winner set.
+// It wraps ErrSignature: to a caller that does not tell the two apart it is
+// the same refusal.
+var ErrRaced = fmt.Errorf("auth: this refresh token was rotated moments ago: %w", ErrSignature)
+
 func (g *Guard) rotate(raw string, grant func(subject string) Grant) (Tokens, error) {
-	claims, err := Verify(g.secret, raw, KindRefresh)
+	claims, err := g.verify(raw, KindRefresh)
 	if err != nil {
 		return Tokens{}, err
+	}
+
+	since := loginStart(claims)
+	if g.cfg.MaxSession > 0 && !since.IsZero() && !time.Now().Before(since.Add(g.cfg.MaxSession)) {
+		return Tokens{}, ErrExpired
 	}
 
 	family := claims.Family
 	switch store := g.cfg.Store.(type) {
 	case nil:
 	case FamilyStore:
-		live, usedAt, err := store.Consume(claims.ID, time.Now())
-		switch {
-		case errors.Is(err, ErrReused):
-			if g.cfg.ReuseGrace > 0 && time.Since(usedAt) <= g.cfg.ReuseGrace {
-				return Tokens{}, ErrSignature
-			}
-			if err := store.RevokeFamily(live); err != nil {
-				return Tokens{}, err
-			}
-			if g.cfg.OnReuse != nil {
-				g.cfg.OnReuse(claims.Subject, live)
-			}
-			return Tokens{}, ErrReused
-		case errors.Is(err, ErrUnknownToken):
-			return Tokens{}, ErrSignature
-		case err != nil:
-			return Tokens{}, err
-		}
-		family = live
+		family, err = g.consume(store, claims)
 	default:
-		live, err := store.Exists(claims.ID)
-		if err != nil {
-			return Tokens{}, err
-		}
-		if !live {
-			return Tokens{}, ErrSignature
-		}
-		if err := store.Revoke(claims.ID); err != nil {
-			return Tokens{}, err
-		}
-		family = ""
+		family, err = spend(store, claims.ID)
+	}
+	if err != nil {
+		return Tokens{}, err
 	}
 
 	next := grant(claims.Subject)
 	next.Family = family
+	next.Since = since
 	return g.IssueGrant(next)
+}
+
+// loginStart is when the login began. It travels in the signed token; a
+// token signed before the claim existed counts from its own issue.
+func loginStart(claims Claims) time.Time {
+	switch {
+	case claims.Since > 0:
+		return time.Unix(claims.Since, 0)
+	case claims.IssuedAt != nil:
+		return claims.IssuedAt.Time
+	}
+	return time.Time{}
+}
+
+// consume spends a refresh token of a family-aware store and answers the
+// family the next pair belongs to. A token spent twice outside the grace
+// revokes its whole family.
+func (g *Guard) consume(store FamilyStore, claims Claims) (string, error) {
+	live, usedAt, err := store.Consume(claims.ID, time.Now())
+	switch {
+	case errors.Is(err, ErrReused):
+		if g.cfg.ReuseGrace > 0 && time.Since(usedAt) <= g.cfg.ReuseGrace {
+			return "", ErrRaced
+		}
+		if err := store.RevokeFamily(live); err != nil {
+			return "", err
+		}
+		if g.cfg.OnReuse != nil {
+			g.cfg.OnReuse(claims.Subject, live)
+		}
+		return "", ErrReused
+	case errors.Is(err, ErrUnknownToken):
+		return "", ErrSignature
+	case err != nil:
+		return "", err
+	}
+	return live, nil
+}
+
+// spend retires a token of a plain store, which knows no families.
+func spend(store Store, id string) (string, error) {
+	live, err := store.Exists(id)
+	if err != nil {
+		return "", err
+	}
+	if !live {
+		return "", ErrSignature
+	}
+	return "", store.Revoke(id)
 }
 
 // Revoke signs out the login a refresh token belongs to: with a FamilyStore
 // the whole chain goes, so an older token of the same login cannot revive it.
 func (g *Guard) Revoke(raw string) error {
-	claims, err := Verify(g.secret, raw, KindRefresh)
+	claims, err := g.verify(raw, KindRefresh)
 	if err != nil {
 		return err
 	}
@@ -262,7 +361,7 @@ func (g *Guard) RevokeAll(subject string) error {
 }
 
 func (g *Guard) Subject(raw string) (string, error) {
-	claims, err := Verify(g.secret, raw, KindRefresh)
+	claims, err := g.verify(raw, KindRefresh)
 	return claims.Subject, err
 }
 
@@ -306,7 +405,18 @@ func (g *Guard) Optional() fiber.Handler {
 }
 
 // admit records the claims, then checks them against the stored account.
+// Once admitted, the account is the request's audit actor.
 func (g *Guard) admit(c fiber.Ctx, claims Claims) error {
+	if err := g.check(c, claims); err != nil {
+		return err
+	}
+	actor := audit.Actor{ID: claims.Subject, IP: c.IP()}
+	c.Locals(audit.ActorKey, actor)
+	c.SetContext(audit.WithActor(c.Context(), actor))
+	return nil
+}
+
+func (g *Guard) check(c fiber.Ctx, claims Claims) error {
 	c.Locals(LocalsClaims, claims)
 	if g.cfg.Loader == nil {
 		return nil
@@ -322,6 +432,31 @@ func (g *Guard) admit(c fiber.Ctx, claims Claims) error {
 	if roled, ok := user.(Roled); ok && roled.AuthRole() != claims.Role {
 		claims.Role = roled.AuthRole()
 		c.Locals(LocalsClaims, claims)
+	}
+	return g.familyLive(claims)
+}
+
+// FamilyChecker is a Store that can tell whether a login family still has a
+// refresh token on record. With one, an access token whose family was
+// revoked is refused at once: signing out ends the access token too.
+type FamilyChecker interface {
+	LiveFamily(family string, now time.Time) (bool, error)
+}
+
+func (g *Guard) familyLive(claims Claims) error {
+	if claims.Family == "" {
+		return nil
+	}
+	checker, ok := g.cfg.Store.(FamilyChecker)
+	if !ok {
+		return nil
+	}
+	live, err := checker.LiveFamily(claims.Family, time.Now())
+	if err != nil {
+		return err
+	}
+	if !live {
+		return ErrRevoked
 	}
 	return nil
 }
@@ -373,7 +508,7 @@ func (g *Guard) authenticate(c fiber.Ctx) (Claims, error) {
 		return Claims{}, ErrMalformed
 	}
 
-	claims, err := Verify(g.secret, raw, KindAccess)
+	claims, err := g.verify(raw, KindAccess)
 	if err != nil {
 		return claims, err
 	}
@@ -439,10 +574,6 @@ func bearer(c fiber.Ctx) string {
 	}
 	return raw
 }
-
-// ErrRevoked is a valid access token whose account is gone or whose token
-// version was bumped since it was signed.
-var ErrRevoked = errors.New("auth: token revoked")
 
 func refuse(err error) error {
 	switch {

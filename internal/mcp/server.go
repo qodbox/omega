@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 )
 
@@ -48,6 +49,9 @@ type Server struct {
 
 	mu  sync.Mutex
 	out *json.Encoder
+	// diagnostics receives what cannot travel on the protocol channel (a
+	// failed write to the client). Stdio servers may log to stderr.
+	diagnostics io.Writer
 }
 
 func New(version string, tools []Tool) *Server {
@@ -55,7 +59,7 @@ func New(version string, tools []Tool) *Server {
 	for _, tool := range tools {
 		index[tool.Name] = tool
 	}
-	return &Server{version: version, tools: tools, index: index}
+	return &Server{version: version, tools: tools, index: index, diagnostics: os.Stderr}
 }
 
 func (s *Server) Serve(in io.Reader, out io.Writer) error {
@@ -147,8 +151,10 @@ func (s *Server) fail(id json.RawMessage, code int, message string) {
 func (s *Server) write(msg response) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A failed write does not stop the server (the next answer may pass),
+	// but it is reported instead of lost.
 	if err := s.out.Encode(msg); err != nil {
-		fmt.Fprintln(io.Discard, err)
+		_, _ = fmt.Fprintln(s.diagnostics, "mcp: cannot write the answer:", err)
 	}
 }
 

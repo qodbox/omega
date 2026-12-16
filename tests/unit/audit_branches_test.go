@@ -2,6 +2,8 @@ package unit
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -69,11 +71,7 @@ func TestValidationMessagesCoverEveryRule(t *testing.T) {
 }
 
 func asValidationError(err error, target **validation.Error) bool {
-	typed, ok := err.(*validation.Error)
-	if ok {
-		*target = typed
-	}
-	return ok
+	return errors.As(err, target)
 }
 
 func TestValidationRejectsANonStruct(t *testing.T) {
@@ -172,11 +170,12 @@ func TestFingerprintReadsTheBearer(t *testing.T) {
 
 	request := httptest.NewRequest("GET", "/empreinte", nil)
 	request.Header.Set(fiber.HeaderAuthorization, "Bearer un-jeton-quelconque")
-	if _, err := app.Test(request, fiber.TestConfig{Timeout: time.Duration(2000) * time.Millisecond}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := app.Test(httptest.NewRequest("GET", "/empreinte", nil), fiber.TestConfig{Timeout: time.Duration(2000) * time.Millisecond}); err != nil {
-		t.Fatal(err)
+	for _, sent := range []*http.Request{request, httptest.NewRequest("GET", "/empreinte", nil)} {
+		response, err := app.Test(sent, fiber.TestConfig{Timeout: time.Duration(2000) * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
 	}
 
 	if withToken == "" {

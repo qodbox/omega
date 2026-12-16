@@ -15,6 +15,12 @@ import (
 const (
 	defaultPerPage = 25
 	maxPerPage     = 200
+
+	// maxPage bounds ?page= so the offset never overflows, and a client
+	// cannot make the database skip billions of rows.
+	maxPage = 100000
+	// maxOffset is the same bound for GraphQL's offset argument.
+	maxOffset = maxPage * maxPerPage
 )
 
 // registryLocal marks a request as served by a registry route, so Authorize
@@ -124,7 +130,7 @@ func (r *Registry) list(c fiber.Ctx, resource *Resource) error {
 		}
 	}
 
-	page := max(fiber.Query[int](c, "page", 1), 1)
+	page := min(max(fiber.Query[int](c, "page", 1), 1), maxPage)
 	perPage := fiber.Query[int](c, "per_page", defaultPerPage)
 	perPage = min(max(perPage, 1), maxPerPage)
 

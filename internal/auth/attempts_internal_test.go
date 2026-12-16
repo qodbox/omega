@@ -7,8 +7,6 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
-
-	"omega/app/models"
 )
 
 func attemptsDB(t *testing.T) *gorm.DB {
@@ -18,7 +16,7 @@ func attemptsDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("ouverture: %v", err)
 	}
-	if err := db.AutoMigrate(&models.LoginAttempt{}); err != nil {
+	if err := db.AutoMigrate(&LoginAttempt{}); err != nil {
 		t.Fatalf("migration: %v", err)
 	}
 	return db
@@ -29,7 +27,7 @@ func TestAttemptsPurgeRemovesOnlyWhatIsExpired(t *testing.T) {
 	tracker := NewAttempts(db, 5, time.Minute)
 	ctx := context.Background()
 
-	if err := db.Create(&[]models.LoginAttempt{
+	if err := db.Create(&[]LoginAttempt{
 		{Identifier: "vieux@test", Address: "1.1.1.1", CreatedAt: time.Now().Add(-time.Hour)},
 		{Identifier: "recent@test", Address: "1.1.1.1", CreatedAt: time.Now()},
 	}).Error; err != nil {
@@ -45,7 +43,7 @@ func TestAttemptsPurgeRemovesOnlyWhatIsExpired(t *testing.T) {
 	}
 
 	var left int64
-	db.Model(&models.LoginAttempt{}).Count(&left)
+	db.Model(&LoginAttempt{}).Count(&left)
 	if left != 1 {
 		t.Fatalf("restants = %d, want 1", left)
 	}
@@ -72,7 +70,7 @@ func TestAttemptsAreDisabledWhenMaxIsZero(t *testing.T) {
 	}
 
 	var stored int64
-	db.Model(&models.LoginAttempt{}).Count(&stored)
+	db.Model(&LoginAttempt{}).Count(&stored)
 	if stored != 0 {
 		t.Fatalf("%d tentative(s) enregistrees alors que la limite est desactivee", stored)
 	}

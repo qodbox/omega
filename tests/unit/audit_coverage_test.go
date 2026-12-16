@@ -123,7 +123,7 @@ func TestValidationErrorMessage(t *testing.T) {
 }
 
 func TestGuardOptionalAndRoles(t *testing.T) {
-	guard := auth.New(auth.Config{Secret: "un-secret-de-test-assez-long-pour-signer"})
+	guard := auth.New(auth.Config{Secret: secret})
 
 	app := fiber.New()
 	app.Get("/libre", guard.Optional(), func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNoContent) })

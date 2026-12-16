@@ -29,6 +29,11 @@ var (
 	ErrNoSubscription = errors.New("services: this user has no subscription")
 	ErrNoCustomer     = errors.New("services: this user is not a Stripe customer yet")
 	ErrWrongMode      = errors.New("services: the event does not match the configured Stripe mode")
+
+	// ErrAlreadySubscribed refuses a checkout for a user whose subscription
+	// is live: a second one would bill them twice. Changing plan goes through
+	// the portal.
+	ErrAlreadySubscribed = errors.New("services: this user already has a live subscription")
 )
 
 // Plan is something on sale.
@@ -109,6 +114,14 @@ func (s *Service) Checkout(ctx context.Context, user *models.User, planName stri
 	}
 	if strings.TrimSpace(plan.Price) == "" {
 		return "", ErrPlanUnpriced
+	}
+
+	subscribed, err := s.Subscribed(ctx, user.ID)
+	if err != nil {
+		return "", err
+	}
+	if subscribed {
+		return "", ErrAlreadySubscribed
 	}
 
 	customer, err := s.customer(ctx, user)
@@ -216,7 +229,7 @@ func (s *Service) Cancel(ctx context.Context, userID uint, immediately bool) (*m
 		return nil, err
 	}
 
-	if err := s.apply(ctx, s.db, userID, updated); err != nil {
+	if err := s.apply(ctx, s.db, userID, updated, 0); err != nil {
 		return nil, err
 	}
 	return s.Current(ctx, userID)
@@ -237,7 +250,7 @@ func (s *Service) Resume(ctx context.Context, userID uint) (*models.BillingSubsc
 		return nil, err
 	}
 
-	if err := s.apply(ctx, s.db, userID, updated); err != nil {
+	if err := s.apply(ctx, s.db, userID, updated, 0); err != nil {
 		return nil, err
 	}
 	return s.Current(ctx, userID)

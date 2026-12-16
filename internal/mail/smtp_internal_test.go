@@ -35,7 +35,7 @@ func fakeSMTP(t *testing.T) (host string, port int, seen *capture) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 
 		reader := bufio.NewReader(conn)
 		write := func(line string) { _, _ = conn.Write([]byte(line + "\r\n")) }

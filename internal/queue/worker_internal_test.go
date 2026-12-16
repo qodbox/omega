@@ -13,8 +13,6 @@ import (
 
 	"github.com/rs/zerolog"
 	"gorm.io/gorm"
-
-	"omega/app/models"
 )
 
 var quiet = zerolog.Nop()
@@ -56,9 +54,9 @@ func eventually(t *testing.T, within time.Duration, what string, condition func(
 	t.Fatalf("timed out waiting for: %s", what)
 }
 
-func jobRows(t *testing.T, db *gorm.DB) []models.Job {
+func jobRows(t *testing.T, db *gorm.DB) []Job {
 	t.Helper()
-	var rows []models.Job
+	var rows []Job
 	if err := db.Order("id").Find(&rows).Error; err != nil {
 		t.Fatalf("read jobs: %v", err)
 	}
@@ -114,7 +112,7 @@ func TestEveryJobRunsExactlyOnceAcrossWorkers(t *testing.T) {
 
 		eventually(t, 60*time.Second, "every job to complete", func() bool {
 			var left int64
-			db.Model(&models.Job{}).Count(&left)
+			db.Model(&Job{}).Count(&left)
 			return left == 0
 		})
 		for _, stop := range stops {
@@ -167,8 +165,8 @@ func TestAJobIsClaimedOnlyOnceASlotIsFree(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 
 		var running, pending int64
-		db.Model(&models.Job{}).Where("status = ?", models.JobRunning).Count(&running)
-		db.Model(&models.Job{}).Where("status = ?", models.JobPending).Count(&pending)
+		db.Model(&Job{}).Where("status = ?", JobRunning).Count(&running)
+		db.Model(&Job{}).Where("status = ?", JobPending).Count(&pending)
 		if running != 1 || pending != 1 {
 			t.Errorf("running=%d pending=%d, want 1 and 1: the second job was claimed without a slot", running, pending)
 		}
@@ -246,7 +244,7 @@ func TestShutdownPastTheDrainTimeoutReleasesTheJob(t *testing.T) {
 			t.Fatalf("rows = %d, want 1", len(rows))
 		}
 		job := rows[0]
-		if job.Status != models.JobPending || job.Attempts != 0 || job.ClaimedAt != nil {
+		if job.Status != JobPending || job.Attempts != 0 || job.ClaimedAt != nil {
 			t.Errorf("job = status %s attempts %d claimed %v, want pending, 0, nil", job.Status, job.Attempts, job.ClaimedAt)
 		}
 		if q.Stats().Interrupted != 1 {
@@ -272,7 +270,7 @@ func TestAJobIsCancelledAtItsTimeout(t *testing.T) {
 		_ = stop()
 
 		job := jobRows(t, db)[0]
-		if job.Status != models.JobPending || job.Attempts != 1 {
+		if job.Status != JobPending || job.Attempts != 1 {
 			t.Errorf("job = %s/%d, want pending after 1 attempt", job.Status, job.Attempts)
 		}
 		if !strings.Contains(job.LastError, "timed out after 30ms") {
@@ -349,7 +347,7 @@ func TestALostClaimCancelsTheJobAndKeepsTheRowUntouched(t *testing.T) {
 		<-started
 
 		// Another worker reclaimed then claimed it: the attempt counter moved.
-		if err := db.Model(&models.Job{}).Where("1 = 1").Update("attempts", 2).Error; err != nil {
+		if err := db.Model(&Job{}).Where("1 = 1").Update("attempts", 2).Error; err != nil {
 			t.Fatal(err)
 		}
 
@@ -362,7 +360,7 @@ func TestALostClaimCancelsTheJobAndKeepsTheRowUntouched(t *testing.T) {
 		_ = stop()
 
 		rows := jobRows(t, db)
-		if len(rows) != 1 || rows[0].Status != models.JobRunning || rows[0].Attempts != 2 {
+		if len(rows) != 1 || rows[0].Status != JobRunning || rows[0].Attempts != 2 {
 			t.Errorf("rows = %+v, want the other claim left untouched", rows)
 		}
 		if q.Stats().Processed != 0 {
@@ -377,9 +375,9 @@ func TestReclaimFailsAJobThatKeepsKillingItsWorker(t *testing.T) {
 		store := NewStore(db)
 		stale := time.Now().Add(-time.Hour)
 		key := "crasher"
-		rows := []models.Job{
-			{Name: "crasher", Queue: "default", Status: models.JobRunning, Attempts: 3, MaxTries: 3, ClaimedAt: &stale, UniqueKey: &key, RunAt: stale},
-			{Name: "survivor", Queue: "default", Status: models.JobRunning, Attempts: 1, MaxTries: 3, ClaimedAt: &stale, RunAt: stale},
+		rows := []Job{
+			{Name: "crasher", Queue: "default", Status: JobRunning, Attempts: 3, MaxTries: 3, ClaimedAt: &stale, UniqueKey: &key, RunAt: stale},
+			{Name: "survivor", Queue: "default", Status: JobRunning, Attempts: 1, MaxTries: 3, ClaimedAt: &stale, RunAt: stale},
 		}
 		if err := db.Create(&rows).Error; err != nil {
 			t.Fatal(err)
@@ -391,10 +389,10 @@ func TestReclaimFailsAJobThatKeepsKillingItsWorker(t *testing.T) {
 		}
 
 		got := jobRows(t, db)
-		if got[0].Status != models.JobFailed || got[0].LastError != LostWorker || got[0].UniqueKey != nil {
+		if got[0].Status != JobFailed || got[0].LastError != LostWorker || got[0].UniqueKey != nil {
 			t.Errorf("crasher = %s %q key %v, want failed, LostWorker, key released", got[0].Status, got[0].LastError, got[0].UniqueKey)
 		}
-		if got[1].Status != models.JobPending || got[1].Attempts != 1 {
+		if got[1].Status != JobPending || got[1].Attempts != 1 {
 			t.Errorf("survivor = %s/%d, want pending with its attempt kept", got[1].Status, got[1].Attempts)
 		}
 	})
@@ -511,7 +509,9 @@ func TestUnknownJobsFailAndCountersAreExported(t *testing.T) {
 	_ = stop()
 
 	var out bytes.Buffer
-	worker.WriteMetrics(&out)
+	if err := worker.WriteMetrics(&out); err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
 		"omega_queue_jobs_failed_total 1",
 		"omega_queue_jobs_processed_total 0",
@@ -524,7 +524,9 @@ func TestUnknownJobsFailAndCountersAreExported(t *testing.T) {
 	}
 
 	var empty bytes.Buffer
-	New(nil).WriteMetrics(&empty)
+	if err := New(nil).WriteMetrics(&empty); err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(empty.String(), "omega_queue_jobs{") {
 		t.Error("a queue without store reported a depth")
 	}

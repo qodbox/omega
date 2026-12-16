@@ -52,13 +52,7 @@ func (r *Resource) payload(ctx context.Context, granted *access, raw map[string]
 		}
 		used[field.Name] = true
 
-		if !r.writableColumn(field, privileged) {
-			continue
-		}
-		if partial && field.Name == "id" {
-			continue
-		}
-		if r.Owner != "" && field.Column == r.Owner && !granted.unscoped {
+		if !r.accepts(field, granted, privileged, partial) {
 			continue
 		}
 
@@ -81,6 +75,19 @@ func (r *Resource) payload(ctx context.Context, granted *access, raw map[string]
 		payload[r.Owner] = granted.ownerID
 	}
 	return payload, nil
+}
+
+// accepts tells whether a write by this actor may set the field: it must be
+// writable for them, never the id of an update, and never the owner column
+// unless the actor reaches every row.
+func (r *Resource) accepts(field Field, granted *access, privileged, partial bool) bool {
+	if !r.writableColumn(field, privileged) {
+		return false
+	}
+	if partial && field.Name == "id" {
+		return false
+	}
+	return r.Owner == "" || field.Column != r.Owner || granted.unscoped
 }
 
 func ignoredKeys(raw map[string]any, used map[string]bool, payload map[string]any, r *Resource) []string {

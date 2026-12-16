@@ -32,16 +32,17 @@ type Discovery struct {
 }
 
 // ResolveDiscovery turns the configured values into a Discovery. An empty mode
-// means "all", except in production, where it means "none": a forgotten
-// setting must not publish the whole schema.
+// means "all" in local development and in the test suite only, and "none"
+// everywhere else (production, staging, preview, an unnamed environment): a
+// forgotten setting must not publish the whole schema of a shared server.
 func ResolveDiscovery(env, mode string, tables any) (Discovery, error) {
 	discovery := Discovery{Tables: SplitList(tables)}
 
 	switch DiscoveryMode(strings.ToLower(strings.TrimSpace(mode))) {
 	case "":
-		discovery.Mode = DiscoverAll
-		if strings.EqualFold(env, "production") || strings.EqualFold(env, "prod") {
-			discovery.Mode = DiscoverNone
+		discovery.Mode = DiscoverNone
+		if developmentEnv(env) {
+			discovery.Mode = DiscoverAll
 		}
 	case DiscoverAll:
 		discovery.Mode = DiscoverAll
@@ -53,6 +54,16 @@ func ResolveDiscovery(env, mode string, tables any) (Discovery, error) {
 		return discovery, fmt.Errorf("api: unknown discovery mode %q (want all, none or allowlist)", mode)
 	}
 	return discovery, nil
+}
+
+// developmentEnv names the environments where publishing every table by
+// default is acceptable: a developer's machine and the test suite.
+func developmentEnv(env string) bool {
+	switch strings.ToLower(strings.TrimSpace(env)) {
+	case "local", "development", "dev", "testing", "test":
+		return true
+	}
+	return false
 }
 
 // SplitList reads a list from configuration: a YAML sequence, or a comma
@@ -131,7 +142,8 @@ func (r *Registry) DiscoverWith(db *gorm.DB, discovery Discovery) ([]string, err
 			continue
 		}
 
-		resource := discovered(table, columns, db.Dialector.Name())
+		resource := discovered(table, columns, db.Name())
+		ownByDefault(resource)
 
 		r.mu.Lock()
 		r.resources = append(r.resources, resource)
@@ -196,6 +208,18 @@ func discovered(table string, columns []gorm.ColumnType, dialect string) *Resour
 	return resource
 }
 
+// DefaultOwnerColumn is the column a discovered table is scoped by when it has
+// one: a role granted "<table>.list" then reads its own rows, never the
+// others', unless it also holds "<table>.any". Configure(table, Owner(...))
+// overrides it.
+const DefaultOwnerColumn = "user_id"
+
+func ownByDefault(resource *Resource) {
+	if resource.Owner == "" && resource.hasColumn(DefaultOwnerColumn) {
+		resource.Owner = DefaultOwnerColumn
+	}
+}
+
 // ambiguousNumeric spots SQLite's bare NUMERIC: gorm declares booleans that
 // way there, so without a declared precision the column is not taken for an
 // exact decimal.
@@ -239,6 +263,12 @@ func internalTable(table string) bool {
 	switch table {
 	case "migrations", "schema_migrations", "refresh_tokens",
 		"jobs", "failed_jobs", "schedule_locks", "sessions", "cache", "password_resets",
+		// The rate limiters' shared counters (internal/ratelimit): client
+		// addresses and hit counts, written by the limiters alone.
+		"rate_limits",
+		// The audit trail (internal/audit): written by the framework alone.
+		// It has no HTTP route: operators read it from the database.
+		"audit_logs",
 		"sqlite_sequence", "goose_db_version",
 		// Written by the authentication layer alone: identifiers and client
 		// addresses of failed logins.
@@ -246,10 +276,17 @@ func internalTable(table string) bool {
 		// Billing state is written by Stripe's webhooks and by nothing else.
 		// Published as resources these would let any authenticated caller POST
 		// themselves a subscription, so they never reach the router.
-		"billing_customers", "billing_subscriptions", "billing_events":
+		"billing_customers", "billing_subscriptions", "billing_events",
+		"password_reset_tokens", "personal_access_tokens", "oauth_tokens":
 		return true
 	}
-	return strings.HasPrefix(table, "sqlite_") || strings.HasPrefix(table, "pg_")
+	// Every billing_* table is Stripe's state, whatever an application adds.
+	for _, prefix := range []string{"sqlite_", "pg_", "billing_"} {
+		if strings.HasPrefix(table, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // Secrets: never served, whatever the resource.

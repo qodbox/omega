@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/graphql-go/graphql"
+	"github.com/rs/zerolog/log"
 )
 
 // Schema builds the GraphQL schema of the registry. Every resolver goes through
@@ -113,7 +114,7 @@ func (r *Registry) resolveList(resource *Resource, p graphql.ResolveParams) (any
 	offset, _ := p.Args["offset"].(int)
 
 	rows := []map[string]any{}
-	if err := readable(query, resource).Limit(min(max(limit, 1), maxPerPage)).Offset(max(offset, 0)).Find(&rows).Error; err != nil {
+	if err := readable(query, resource).Limit(min(max(limit, 1), maxPerPage)).Offset(min(max(offset, 0), maxOffset)).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	for _, row := range rows {
@@ -164,7 +165,7 @@ func (r *Registry) resolveCreate(resource *Resource, p graphql.ResolveParams) (a
 	}
 
 	if err := r.insert(p.Context, resource, payload); err != nil {
-		return nil, err
+		return nil, graphqlRefused(p.Context, resource, err)
 	}
 
 	row, err := r.load(p.Context, resource, granted, insertedID(payload))
@@ -195,7 +196,7 @@ func (r *Registry) resolveUpdate(resource *Resource, p graphql.ResolveParams) (a
 
 	affected, err := r.change(p.Context, resource, granted, id, payload)
 	if err != nil {
-		return nil, err
+		return nil, graphqlRefused(p.Context, resource, err)
 	}
 	if affected == 0 {
 		return nil, nil
@@ -223,7 +224,19 @@ func (r *Registry) resolveDelete(resource *Resource, p graphql.ResolveParams) (a
 	}
 
 	affected, err := r.remove(p.Context, resource, granted, id)
-	return affected > 0, err
+	if err != nil {
+		return nil, graphqlRefused(p.Context, resource, err)
+	}
+	return affected > 0, nil
+}
+
+// graphqlRefused is writeRejected for the resolvers: the database's own
+// message (constraint names, table and column names, SQL fragments) is logged,
+// never sent to the client, exactly as REST does.
+func graphqlRefused(ctx context.Context, resource *Resource, err error) error {
+	log.Ctx(ctx).Error().Err(err).Str("resource", resource.Plural).
+		Msg("api: the database refused the write")
+	return errors.New("the database refused this " + resource.Singular)
 }
 
 // arguments collects the arguments that name a field; payload decides which

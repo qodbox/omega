@@ -15,6 +15,8 @@ import (
 	"github.com/go-gormigrate/gormigrate/v2"
 	"github.com/rs/zerolog"
 	"gorm.io/gorm"
+
+	"omega/internal/database/dbtest"
 )
 
 type widget struct {
@@ -60,7 +62,7 @@ func postgresOrSkip(t *testing.T) *gorm.DB {
 	if dsn == "" {
 		t.Skipf("%s is not set", PostgresTestEnv)
 	}
-	db, drop, err := openPostgresSchema(dsn, fmt.Sprintf("dbtest_%d", time.Now().UnixNano()))
+	db, drop, err := dbtest.OpenPostgresSchema(dsn, fmt.Sprintf("dbtest_%d", time.Now().UnixNano()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +243,7 @@ func TestPostgresMigrationsWaitForTheAdvisoryLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer holder.Close()
+	defer func() { _ = holder.Close() }()
 	if _, err := holder.ExecContext(context.Background(), "SELECT pg_advisory_lock($1)", advisoryKey); err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +280,7 @@ func TestMySQLMigrationsWaitForTheNamedLock(t *testing.T) {
 	if dsn == "" {
 		t.Skipf("%s is not set", MySQLTestEnv)
 	}
-	db, drop, err := openMySQLDatabase(dsn, fmt.Sprintf("dbtest_%d", time.Now().UnixNano()))
+	db, drop, err := dbtest.OpenMySQLDatabase(dsn, fmt.Sprintf("dbtest_%d", time.Now().UnixNano()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +291,7 @@ func TestMySQLMigrationsWaitForTheNamedLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer holder.Close()
+	defer func() { _ = holder.Close() }()
 	var schema string
 	if err := holder.QueryRowContext(context.Background(), "SELECT DATABASE()").Scan(&schema); err != nil {
 		t.Fatal(err)

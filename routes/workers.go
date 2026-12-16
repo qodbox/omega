@@ -9,6 +9,8 @@ import (
 	"omega"
 	"omega/app/jobs"
 	"omega/app/listeners"
+	"omega/app/services/privacy"
+	"omega/internal/audit"
 	jwt "omega/internal/auth"
 	"omega/internal/queue"
 )
@@ -69,6 +71,12 @@ func RegisterWorkers(app *omega.App) error {
 			}
 			return nil
 		}).
+		DailyAt("anonymize-deleted-users", "04:00", func(ctx context.Context) error {
+			return anonymizeDeletedUsers(ctx, app)
+		}).
+		DailyAt("prune-audit-logs", "04:30", func(ctx context.Context) error {
+			return pruneAuditLogs(ctx, app)
+		}).
 		DailyAt("report", "03:00", func(ctx context.Context) error {
 			pending, err := app.Queue.Store().Pending(ctx)
 			if err != nil {
@@ -79,6 +87,34 @@ func RegisterWorkers(app *omega.App) error {
 		})
 
 	return nil
+}
+
+// anonymizeDeletedUsers overwrites the personal data of accounts soft-deleted
+// more than auth.anonymize_after_days ago (0 turns it off).
+func anonymizeDeletedUsers(ctx context.Context, app *omega.App) error {
+	days := app.Cfg.Int("auth.anonymize_after_days")
+	if days <= 0 {
+		return nil
+	}
+	done, err := privacy.NewAnonymizer(app.DB).Run(ctx, time.Now().AddDate(0, 0, -days), 500)
+	if done > 0 {
+		app.Log.Info().Int("users", done).Msg("anonymized accounts deleted long ago")
+	}
+	return err
+}
+
+// pruneAuditLogs deletes the audit entries older than audit.retention_days
+// (0 keeps everything).
+func pruneAuditLogs(ctx context.Context, app *omega.App) error {
+	days := app.Cfg.Int("audit.retention_days")
+	if days <= 0 {
+		return nil
+	}
+	removed, err := audit.Prune(ctx, app.DB, time.Now().AddDate(0, 0, -days))
+	if removed > 0 {
+		app.Log.Info().Int64("entries", removed).Msg("pruned old audit entries")
+	}
+	return err
 }
 
 func decode[T any](payload []byte) (T, error) {

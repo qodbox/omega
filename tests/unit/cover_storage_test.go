@@ -24,7 +24,7 @@ func aqsCovDisk(t *testing.T) *storage.Disk {
 func TestAqsCovNewRefusesARootBuriedUnderAFile(t *testing.T) {
 	base := t.TempDir()
 	blocker := filepath.Join(base, "fichier")
-	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
 		t.Fatalf("ecriture: %v", err)
 	}
 
@@ -99,10 +99,10 @@ func TestAqsCovResolveRefusesASymlinkEscape(t *testing.T) {
 	root := filepath.Join(base, "racine")
 	outside := filepath.Join(base, "dehors")
 
-	if err := os.MkdirAll(outside, 0o755); err != nil {
+	if err := os.MkdirAll(outside, 0o750); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("vole-moi"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("vole-moi"), 0o600); err != nil {
 		t.Fatalf("ecriture: %v", err)
 	}
 
@@ -152,10 +152,12 @@ func TestAqsCovWritesFailOnALockedDirectory(t *testing.T) {
 
 	disk := aqsCovDisk(t)
 	locked := filepath.Join(disk.Root(), "verrouille")
-	if err := os.Mkdir(locked, 0o555); err != nil {
+	// Read and traverse only, for the owner alone. No chmod back is needed at
+	// cleanup: the writes below fail, so the directory stays empty, and
+	// removing an empty directory only needs write access to its parent.
+	if err := os.Mkdir(locked, 0o500); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
 
 	if _, err := disk.Put("verrouille/sous/f.txt", strings.NewReader("x")); err == nil {
 		t.Fatal("Put = nil dans un repertoire verrouille, want une erreur")
@@ -167,7 +169,7 @@ func TestAqsCovWritesFailOnALockedDirectory(t *testing.T) {
 
 func TestAqsCovPutRefusesToOverwriteADirectory(t *testing.T) {
 	disk := aqsCovDisk(t)
-	if err := os.Mkdir(filepath.Join(disk.Root(), "dossier"), 0o755); err != nil {
+	if err := os.Mkdir(filepath.Join(disk.Root(), "dossier"), 0o750); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 

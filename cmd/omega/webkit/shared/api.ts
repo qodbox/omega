@@ -241,11 +241,23 @@ async function openSession(path: string, payload: Record<string, string>) {
   return user
 }
 
+// Register answers 202 with the same message whether the address was free or
+// already taken, and opens no session: the account is signed in afterwards
+// with the same credentials. A taken address therefore surfaces as the
+// login's "Invalid credentials", never as "already registered".
+async function register(name: string, email: string, password: string) {
+  await request<{ message: string }>("/auth/register", {
+    method: "POST",
+    auth: false,
+    body: JSON.stringify({ name, email, password }),
+  })
+  return openSession("/auth/login", { email, password })
+}
+
 export const api = {
   login: (email: string, password: string) => openSession("/auth/login", { email, password }),
 
-  register: (name: string, email: string, password: string) =>
-    openSession("/auth/register", { name, email, password }),
+  register,
 
   me: () => request<{ data: User }>("/auth/me"),
 

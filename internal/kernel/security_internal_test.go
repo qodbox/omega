@@ -56,11 +56,8 @@ func TestLimiterReadsItsSection(t *testing.T) {
 	server.Post("/other", app.Limiter("other"), func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
 
 	status := func(path string) int {
-		result, err := server.Test(httptest.NewRequest(http.MethodPost, path, nil), fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return result.StatusCode
+		code, _ := fiberAnswer(t, server, httptest.NewRequest(http.MethodPost, path, nil))
+		return code
 	}
 
 	for i := 0; i < 2; i++ {
@@ -91,14 +88,14 @@ func TestSecurityHeadersAndNoStore(t *testing.T) {
 		return c.JSON(fiber.Map{})
 	})
 	server.Get("/api/auth/me", func(c fiber.Ctx) error { return c.JSON(fiber.Map{}) })
-	server.Get("/app", func(c fiber.Ctx) error { return c.SendString("spa") })
+	server.Get("/app", func(c fiber.Ctx) error {
+		c.Type("html", "utf-8")
+		return c.SendString("<p>spa</p>")
+	})
 
 	get := func(path string) http.Header {
-		result, err := server.Test(httptest.NewRequest(http.MethodGet, path, nil), fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return result.Header
+		_, header := fiberAnswer(t, server, httptest.NewRequest(http.MethodGet, path, nil))
+		return header
 	}
 
 	public := get("/api/public")
@@ -115,9 +112,11 @@ func TestSecurityHeadersAndNoStore(t *testing.T) {
 		t.Error("an auth answer may be cached")
 	}
 
+	// An HTML page outside the API gets a page policy, not the closed one
+	// that would stop it from loading its own scripts.
 	spa := get("/app")
-	if spa.Get("Content-Security-Policy") != "" {
-		t.Error("the API policy leaked onto a non-API path")
+	if got := spa.Get("Content-Security-Policy"); got != PageCSP("<p>spa</p>") {
+		t.Errorf("SPA policy = %q, want PageCSP", got)
 	}
 	if spa.Get("X-Frame-Options") != "DENY" {
 		t.Error("the framing protection is missing outside the API")

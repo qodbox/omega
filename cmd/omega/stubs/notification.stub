@@ -1,12 +1,16 @@
 package notifications
 
 import (
+	"omega/app/policies"
 	"omega/internal/mail"
 )
 
 type {{.Name}} struct {
-	To   string
-	Name string
+	// UserID is the account notified: the broadcast goes to its own channel
+	// (users.<id>), which only that account may listen to.
+	UserID uint
+	To     string
+	Name   string
 }
 
 func (n {{.Name}}) Channels() []string { return []string{"mail"} }
@@ -20,5 +24,5 @@ func (n {{.Name}}) ToMail() mail.Message {
 }
 
 func (n {{.Name}}) ToBroadcast() (string, string, any) {
-	return "notifications", "{{.Snake}}", map[string]any{"name": n.Name}
+	return policies.UserChannel(n.UserID), "{{.Snake}}", map[string]any{"name": n.Name}
 }

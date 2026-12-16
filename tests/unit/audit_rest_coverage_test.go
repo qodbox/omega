@@ -62,7 +62,7 @@ type Facture struct {
 func (f *Facture) Payee() bool { return false }
 func (f Facture) TableName() string { return "factures" }
 `
-	if err := os.WriteFile(filepath.Join(dir, "facture.go"), []byte(source), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "facture.go"), []byte(source), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -121,7 +121,7 @@ type Ligne struct {
 
 func (c *Commande) Total() float64 { return 0 }
 `
-	if err := os.WriteFile(filepath.Join(dir, "commande.go"), []byte(source), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "commande.go"), []byte(source), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -140,7 +140,7 @@ func (c *Commande) Total() float64 { return 0 }
 func TestMcpSearchHonoursItsLimitAndMisses(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"a.go", "b.go", "c.go"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("package p\n// aiguille\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("package p\n// aiguille\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -164,7 +164,7 @@ func TestMcpSearchHonoursItsLimitAndMisses(t *testing.T) {
 
 func TestMcpReadRejectsADirectory(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "sous"), 0o755); err != nil {
+	if err := os.Mkdir(filepath.Join(dir, "sous"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 

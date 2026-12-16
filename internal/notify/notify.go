@@ -45,7 +45,9 @@ func (n *Notifier) Send(ctx context.Context, notification Notification) error {
 				continue
 			}
 			name, event, data := caster.ToBroadcast()
-			n.hub.Publish(name, event, data)
+			if _, err := n.hub.Send(name, event, data); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

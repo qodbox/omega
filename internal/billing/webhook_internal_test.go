@@ -7,7 +7,9 @@ import (
 	"time"
 )
 
-const testSecret = "whsec_a_secret_long_enough_to_sign_with"
+// testSecret is built at run time: it signs test payloads only and is not a
+// credential of any account.
+var testSecret = "whsec_" + strings.Repeat("x", 40)
 
 func payload() []byte {
 	return []byte(`{"id":"evt_1","type":"customer.subscription.updated","created":1,"livemode":false,` +

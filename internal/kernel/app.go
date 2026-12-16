@@ -18,6 +18,7 @@ import (
 	"github.com/rs/zerolog"
 	"gorm.io/gorm"
 
+	"omega/internal/audit"
 	"omega/internal/broadcast"
 	"omega/internal/cache"
 	"omega/internal/currency"
@@ -55,6 +56,8 @@ type App struct {
 
 	addr      string
 	container *Container
+	// rates is where the rate limiters count (RateLimiter).
+	rates *rateLimits
 }
 
 type bootConfig struct {
@@ -131,6 +134,9 @@ func Boot(opts ...Option) (*App, error) {
 	if err := app.bootServices(conf); err != nil {
 		return nil, err
 	}
+	if err := app.bootBroadcastBus(conf, cfg.withHTTP); err != nil {
+		return nil, err
+	}
 
 	if cfg.withHTTP {
 		if err := app.bootHTTP(conf); err != nil {
@@ -155,6 +161,12 @@ func (a *App) bootDatabase() error {
 		return fmt.Errorf("kernel: %w", err)
 	}
 	a.DB = db
+
+	// The audit trail of the watched tables (config/audit.yaml): every
+	// create, update and delete is recorded with the actor from the context.
+	if err := audit.Watch(db, a.Cfg.StringSlice("audit.tables")...); err != nil {
+		return fmt.Errorf("kernel: %w", err)
+	}
 	return nil
 }
 
@@ -176,6 +188,7 @@ func (a *App) bootServices(conf *Config) error {
 	if a.DB != nil {
 		a.Queue = queue.New(queue.NewStore(a.DB))
 	}
+	a.bootRateLimits(conf)
 
 	a.Mail = mail.New(mail.Config{
 		Driver:   conf.StringOr("mail.driver", "log"),
@@ -244,7 +257,7 @@ func (a *App) bootHTTP(conf *Config) error {
 	a.Fiber.Use(noStore())
 
 	if conf.IntOr("app.ratelimit.max", 0) > 0 {
-		a.Fiber.Use(limiter.New(limiter.Config{
+		a.Fiber.Use(a.rateLimiter(a.limits().global, limiter.Config{
 			Max:          conf.IntOr("app.ratelimit.max", 120),
 			Expiration:   conf.Duration("app.ratelimit.window"),
 			KeyGenerator: rateKey,
@@ -269,7 +282,7 @@ func (a *App) CredentialLimiter() fiber.Handler {
 		window = time.Minute
 	}
 
-	return limiter.New(limiter.Config{
+	return a.RateLimiter(limiter.Config{
 		Max:        max,
 		Expiration: window,
 		// c.IP() reads app.proxy_header only from a proxy listed in
@@ -427,6 +440,12 @@ func (a *App) Shutdown() error {
 
 	if a.Cache != nil {
 		a.Cache.Close()
+	}
+
+	// Before the database closes: the bus sends what is queued and lets go
+	// of its LISTEN connection.
+	if a.Broadcast != nil {
+		a.Broadcast.StopBus()
 	}
 
 	if a.Databases != nil {

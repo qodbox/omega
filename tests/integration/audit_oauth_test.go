@@ -7,6 +7,7 @@ import (
 
 	"github.com/markbates/goth"
 
+	"omega/app/models"
 	authsvc "omega/app/services/auth"
 	jwt "omega/internal/auth"
 )
@@ -68,19 +69,56 @@ func TestProviderAcceptsTheStringFormOfTheVerifiedFlag(t *testing.T) {
 	}
 }
 
-func TestAnUnverifiedProviderCreatesAnUnverifiedAccount(t *testing.T) {
+func TestAnUnverifiedProviderCreatesNoAccount(t *testing.T) {
+	s := boot(t)
+	service := authService(t, s)
+
+	_, err := service.SignInWithProvider(context.Background(), goth.User{
+		Provider: "un-fournisseur",
+		Email:    "nouveau@integration.test",
+		Name:     "Nouveau",
+	})
+	if !errors.Is(err, authsvc.ErrUnverifiedProvider) {
+		t.Fatalf("attendu ErrUnverifiedProvider, obtenu %v", err)
+	}
+	var count int64
+	if err := s.app.DB.Model(&models.User{}).Where("email = ?", "nouveau@integration.test").Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("un email non verifie a cree %d compte(s)", count)
+	}
+}
+
+// The answer to an unverified address must not depend on whether an account
+// holds it, or the provider becomes a way to list registered addresses.
+func TestAnUnverifiedProviderGetsTheSameAnswerForAKnownAndAnUnknownAddress(t *testing.T) {
+	s := boot(t)
+	s.signUp("connu@integration.test")
+	service := authService(t, s)
+
+	_, known := service.SignInWithProvider(context.Background(), goth.User{Provider: "un-fournisseur", Email: "connu@integration.test"})
+	_, unknown := service.SignInWithProvider(context.Background(), goth.User{Provider: "un-fournisseur", Email: "inconnu@integration.test"})
+	if !errors.Is(known, authsvc.ErrUnverifiedProvider) || !errors.Is(unknown, authsvc.ErrUnverifiedProvider) {
+		t.Fatalf("reponses differentes: compte connu %v, compte inconnu %v", known, unknown)
+	}
+}
+
+// goth only returns a verified address for GitHub (public profile email or
+// verified primary address), without a flag in the profile.
+func TestGitHubAddressesAreTrustedWithoutAFlag(t *testing.T) {
 	s := boot(t)
 	service := authService(t, s)
 
 	session, err := service.SignInWithProvider(context.Background(), goth.User{
-		Email: "nouveau@integration.test",
-		Name:  "Nouveau",
+		Provider: "github",
+		Email:    "octo@integration.test",
 	})
 	if err != nil {
-		t.Fatalf("creation refusee: %v", err)
+		t.Fatalf("adresse GitHub refusee: %v", err)
 	}
-	if session.User.EmailVerifiedAt != nil {
-		t.Fatal("un email non verifie a ete marque comme verifie")
+	if session.User.EmailVerifiedAt == nil {
+		t.Fatal("l'adresse GitHub n'a pas ete marquee comme verifiee")
 	}
 }
 

@@ -185,7 +185,7 @@ func (c *Client) attempt(ctx context.Context, method, path string, form url.Valu
 		// a GET has no effect, and a POST carries an idempotency key.
 		return true, err
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 
 	// A Stripe payload is small; the cap is there so a wrong host cannot feed
 	// us an unbounded body.

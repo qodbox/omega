@@ -1,6 +1,8 @@
 package integration
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -91,14 +93,15 @@ func TestMetricsAreProtected(t *testing.T) {
 }
 
 func TestMetricsAcceptTheScraperToken(t *testing.T) {
-	s := bootWith(t, map[string]string{"METRICS_TOKEN": "a-scraper-token-from-the-config"})
+	scraper := randomSecret(t, 24)
+	s := bootWith(t, map[string]string{"METRICS_TOKEN": scraper})
 
-	s.token = "a-scraper-token-from-the-config"
+	s.token = scraper
 	if answer := s.get("/api/metrics"); answer.status != http.StatusOK || !strings.Contains(answer.raw, "omega_uptime_seconds") {
 		t.Errorf("with the token: status = %d", answer.status)
 	}
 
-	s.token = "a-scraper-token-from-the-confih"
+	s.token = scraper[:len(scraper)-1] + "!" // one character off
 	if answer := s.get("/api/metrics"); answer.status != http.StatusUnauthorized {
 		t.Errorf("wrong token: status = %d, want 401", answer.status)
 	}
@@ -158,9 +161,8 @@ func TestProductionCookiesAreSecure(t *testing.T) {
 	s := bootWith(t, map[string]string{"APP_ENV": "production"})
 	s.cookies = true
 
-	answer := s.post("/api/auth/register", map[string]any{
-		"name": "Prod", "email": "prod@integration.test", "password": password,
-	})
+	// Register opens no session: the cookies come from the login.
+	answer := s.signUp("prod@integration.test")
 	for _, name := range []string{"omega_access", "omega_refresh", "omega_csrf"} {
 		if cookie := setCookie(answer, name); cookie == nil || !cookie.Secure {
 			t.Errorf("%s is not Secure in production: %+v", name, cookie)
@@ -227,18 +229,29 @@ func TestBootRefusesAWeakSecretOutsideTests(t *testing.T) {
 func TestBootAcceptsAStrongSecret(t *testing.T) {
 	s := bootWith(t, map[string]string{
 		"APP_ENV":     "production",
-		"AUTH_SECRET": "q3m1Kc0x8b0e2u4n6Q9t1y3r5w7z9A2c4E6g8I0k2M4o6Q8s0U2w4Y6a8C0e2G4i",
+		"AUTH_SECRET": randomSecret(t, 48),
 	})
 	if s.get("/api/health").status != http.StatusOK {
 		t.Fatal("a strong secret was refused")
 	}
 }
 
+// randomSecret is what `openssl rand -base64 n` would print: drawn at run
+// time, so no credential-looking literal lives in the sources.
+func randomSecret(t *testing.T, size int) string {
+	t.Helper()
+	raw := make([]byte, size)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
 func TestWebhookBodiesAreBounded(t *testing.T) {
 	s := bootWith(t, map[string]string{
 		"BILLING_ENABLED":       "true",
-		"STRIPE_SECRET_KEY":     "sk_test_bounded",
-		"STRIPE_WEBHOOK_SECRET": "whsec_bounded",
+		"STRIPE_SECRET_KEY":     "sk_test_" + randomSecret(t, 12),
+		"STRIPE_WEBHOOK_SECRET": "whsec_" + randomSecret(t, 12),
 	})
 
 	request := httptest.NewRequest(http.MethodPost, "/api/billing/webhook", strings.NewReader(strings.Repeat("x", 300*1024)))
@@ -248,6 +261,7 @@ func TestWebhookBodiesAreBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = result.Body.Close() }()
 	if result.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Errorf("oversized webhook: status = %d, want 413", result.StatusCode)
 	}

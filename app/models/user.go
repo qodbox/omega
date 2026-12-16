@@ -14,9 +14,12 @@ const (
 )
 
 type User struct {
-	ID       uint   `gorm:"primarykey" json:"id"`
-	Name     string `gorm:"size:120;not null" json:"name"`
-	Email    string `gorm:"size:255;not null;uniqueIndex" json:"email"`
+	ID   uint   `gorm:"primarykey" json:"id"`
+	Name string `gorm:"size:120;not null" json:"name"`
+	// Unique among live rows only (idx_users_email_live, migration
+	// 20261216000001): a tag here would rebuild a whole-table index that
+	// keeps a deleted account's address forever.
+	Email    string `gorm:"size:255;not null" json:"email"`
 	Password string `gorm:"size:255;not null" json:"-"`
 	Role     string `gorm:"size:32;not null;default:user;index" json:"role"`
 

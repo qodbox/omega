@@ -75,8 +75,44 @@ func (k Cookies) sameSite() string {
 func (g *Guard) CookiesEnabled() bool { return g.cfg.Cookies.Enabled }
 
 // CookieMode reports whether the answer to a sign-in should travel in
-// cookies: the transport is on and the client did not ask for bearer tokens.
+// cookies: the transport is on, the client did not ask for bearer tokens, and
+// the request cannot have been forged by another site. A request that echoes
+// omega_csrf in X-CSRF-Token proved it reads this origin's cookies. Otherwise
+// a request a third-party page could send without a CORS preflight (a form
+// post, a text/plain or untyped body, or one the browser marks cross-site)
+// gets the bearer body instead: its Set-Cookie would plant the attacker's
+// session in the visitor's browser (login CSRF), and the page cannot read the
+// body. A JSON request needs a preflight, which the CORS allow-list refuses
+// to foreign origins.
 func (g *Guard) CookieMode(c fiber.Ctx) bool {
+	if !g.cfg.Cookies.Enabled || strings.EqualFold(strings.TrimSpace(c.Get(HeaderMode)), TransportBearer) {
+		return false
+	}
+	if CheckCSRF(c) == nil {
+		return true
+	}
+	return !forgeable(c)
+}
+
+// forgeable reports a request another site could have sent with the
+// visitor's cookies and without a preflight.
+func forgeable(c fiber.Ctx) bool {
+	if strings.EqualFold(strings.TrimSpace(c.Get("Sec-Fetch-Site")), "cross-site") {
+		return true
+	}
+	media, _, _ := strings.Cut(strings.ToLower(c.Get(fiber.HeaderContentType)), ";")
+	switch strings.TrimSpace(media) {
+	case "application/x-www-form-urlencoded", "multipart/form-data", "text/plain":
+		return true
+	case "":
+		return len(c.Body()) > 0
+	}
+	return false
+}
+
+// BrowserMode is CookieMode for a top-level navigation, which cannot set a
+// header: the OAuth callback, protected by its own signed state instead.
+func (g *Guard) BrowserMode(c fiber.Ctx) bool {
 	return g.cfg.Cookies.Enabled && !strings.EqualFold(strings.TrimSpace(c.Get(HeaderMode)), TransportBearer)
 }
 

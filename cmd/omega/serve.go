@@ -49,7 +49,9 @@ func serveCmd() *cobra.Command {
 		Short: "Start the HTTP server",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if port > 0 {
-				os.Setenv("APP_PORT", fmt.Sprint(port))
+				if err := os.Setenv("APP_PORT", fmt.Sprint(port)); err != nil {
+					return fmt.Errorf("serve: --port: %w", err)
+				}
 			}
 
 			app, err := bootWeb()
@@ -103,15 +105,17 @@ func buildCmd() *cobra.Command {
 			"is a static binary that cross-compiles and runs on a scratch image.\n\n" +
 			"--drivers keeps only the database drivers you ship with: leaving out\n" +
 			"postgres and mysql takes about 4 MB off the binary.",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			args = []string{"build", "-trimpath", "-ldflags", "-s -w"}
-
-			if tags := excludedDriverTags(drivers); tags != "" {
-				args = append(args, "-tags", tags)
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			goArgs, err := buildArgs(output, drivers)
+			if err != nil {
+				return err
 			}
-			args = append(args, "-o", output, "./cmd/omega")
 
-			build := exec.Command("go", args...)
+			// The program is the fixed "go" tool; buildArgs checked every
+			// argument (the output cannot pass for a flag, the tags come from
+			// the closed driver list), and each one is a separate argv entry
+			// (no shell). It is the local CLI user's own build command.
+			build := exec.Command("go", goArgs...) //nolint:gosec // G204: fixed program, arguments validated by buildArgs.
 			build.Env = append(os.Environ(), "CGO_ENABLED=0")
 			build.Stdout, build.Stderr = os.Stdout, os.Stderr
 
@@ -173,7 +177,7 @@ func routesCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer app.Shutdown()
+			defer shutdown(app)
 
 			type entry struct {
 				path    string
@@ -210,6 +214,29 @@ func routesCmd() *cobra.Command {
 	}
 }
 
+// knownDrivers are the database drivers the binary can embed.
+var knownDrivers = []string{"sqlite", "postgres", "mysql"}
+
+// buildArgs is the argument list of `go build`. The output must be a file
+// path, not something the go tool would read as a flag, and every driver must
+// be a known one: a typo would otherwise silently drop all three drivers.
+func buildArgs(output string, drivers []string) ([]string, error) {
+	if strings.TrimSpace(output) == "" || strings.HasPrefix(output, "-") {
+		return nil, fmt.Errorf("build: --output %q: give a file path", output)
+	}
+	for _, name := range drivers {
+		if !slices.Contains(knownDrivers, strings.ToLower(strings.TrimSpace(name))) {
+			return nil, fmt.Errorf("build: --drivers: unknown driver %q (want %s)", name, strings.Join(knownDrivers, ", "))
+		}
+	}
+
+	goArgs := []string{"build", "-trimpath", "-ldflags", "-s -w"}
+	if tags := excludedDriverTags(drivers); tags != "" {
+		goArgs = append(goArgs, "-tags", tags)
+	}
+	return append(goArgs, "-o", output, "./cmd/omega"), nil
+}
+
 // The build embeds every driver; exclude the ones that were not asked for.
 func excludedDriverTags(kept []string) string {
 	if len(kept) == 0 {
@@ -222,7 +249,7 @@ func excludedDriverTags(kept []string) string {
 	}
 
 	tags := []string{}
-	for _, driver := range []string{"sqlite", "postgres", "mysql"} {
+	for _, driver := range knownDrivers {
 		if !wanted[driver] {
 			tags = append(tags, "no"+driver)
 		}

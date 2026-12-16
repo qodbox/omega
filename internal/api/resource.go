@@ -136,23 +136,14 @@ func describe(typ reflect.Type) []Field {
 		if !structField.IsExported() {
 			continue
 		}
-		if structField.Anonymous && structField.Tag.Get("json") == "" {
-			embedded := structField.Type
-			if embedded.Kind() == reflect.Pointer {
-				embedded = embedded.Elem()
-			}
-			if embedded.Kind() == reflect.Struct && embedded.String() != "time.Time" {
-				fields = append(fields, describe(embedded)...)
-				continue
-			}
-		}
-
-		name, options, _ := strings.Cut(structField.Tag.Get("json"), ",")
-		if name == "-" {
+		if embedded, ok := embeddedStruct(structField); ok {
+			fields = append(fields, describe(embedded)...)
 			continue
 		}
-		if name == "" {
-			name = toSnake(structField.Name)
+
+		name, options, described := jsonName(structField)
+		if !described {
+			continue
 		}
 
 		kind := structField.Type.Kind()
@@ -171,6 +162,37 @@ func describe(typ reflect.Type) []Field {
 		})
 	}
 	return fields
+}
+
+// embeddedStruct is the struct an untagged embedded field brings in, whose
+// fields describe the model as if they were its own.
+func embeddedStruct(structField reflect.StructField) (reflect.Type, bool) {
+	if !structField.Anonymous || structField.Tag.Get("json") != "" {
+		return nil, false
+	}
+	embedded := structField.Type
+	if embedded.Kind() == reflect.Pointer {
+		embedded = embedded.Elem()
+	}
+	return embedded, embedded.Kind() == reflect.Struct && embedded.String() != "time.Time"
+}
+
+// jsonName is the name a field goes by and its json options; false when the
+// field is not part of the resource.
+func jsonName(structField reflect.StructField) (string, string, bool) {
+	name, options, _ := strings.Cut(structField.Tag.Get("json"), ",")
+	switch {
+	case name == "-" && structField.Type.String() == "gorm.DeletedAt":
+		// Kept out of JSON, but the resource must know it soft-deletes:
+		// without it a delete removed the row for good and a list served
+		// rows the application had deleted. visible() still strips it.
+		return deletedAt, options, true
+	case name == "-":
+		return "", "", false
+	case name == "":
+		return toSnake(structField.Name), options, true
+	}
+	return name, options, true
 }
 
 func openapiType(typ reflect.Type) (string, string) {

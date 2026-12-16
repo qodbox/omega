@@ -22,8 +22,12 @@ func waitFor(t *testing.T, what string, condition func() bool) {
 }
 
 func streamApp(hub *Hub) *fiber.App {
+	return streamAppWith(hub, func(fiber.Ctx) Grant { return Grant{Allow: func(string) bool { return true }} })
+}
+
+func streamAppWith(hub *Hub, grant func(fiber.Ctx) Grant) *fiber.App {
 	app := fiber.New(fiber.Config{})
-	app.Get("/events", hub.Stream(20*time.Millisecond))
+	app.Get("/events", Permit(grant), hub.Stream(20*time.Millisecond))
 	return app
 }
 
@@ -72,9 +76,14 @@ func TestStreamSubscribesToTheRequestedChannels(t *testing.T) {
 	<-done
 }
 
-func TestStreamWithoutChannelsReceivesEverything(t *testing.T) {
+// A stream that names no channel used to hear every channel of the hub, what
+// every other account was sent included. It now hears its grant's channels
+// and nothing else.
+func TestStreamWithoutChannelsHearsOnlyItsGrant(t *testing.T) {
 	hub := New()
-	app := streamApp(hub)
+	app := streamAppWith(hub, func(fiber.Ctx) Grant {
+		return Grant{Channels: []string{"users.7"}, Owner: "user:7"}
+	})
 
 	done := make(chan struct{})
 	go func() {
@@ -84,8 +93,11 @@ func TestStreamWithoutChannelsReceivesEverything(t *testing.T) {
 
 	waitFor(t, "l'abonne s'enregistre", func() bool { return hub.Count() == 1 })
 
-	if delivered := hub.Publish("n-importe-quoi", "tick", 1); delivered != 1 {
-		t.Errorf("un abonne sans filtre n'a pas recu: %d", delivered)
+	if delivered := hub.Publish("n-importe-quoi", "tick", 1); delivered != 0 {
+		t.Errorf("a stream without channels heard another channel: %d", delivered)
+	}
+	if delivered := hub.Publish("users.7", "tick", 1); delivered != 1 {
+		t.Errorf("a stream did not hear its own channel: %d", delivered)
 	}
 
 	hub.Shutdown()

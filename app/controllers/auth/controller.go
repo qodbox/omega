@@ -22,17 +22,24 @@ func NewController(service *service.Service, guard *jwt.Guard) *Controller {
 	return &Controller{auth: service, guard: guard}
 }
 
+// RegisteredMessage is the whole answer to a valid registration: it reads
+// the same for a new address and for one that already has an account.
+const RegisteredMessage = "If this address can be used, the account is ready. Sign in to continue."
+
+// Register answers 202 to any valid payload, without telling whether the
+// address already had an account (account enumeration).
 func (a *Controller) Register(c fiber.Ctx) error {
 	body, err := validation.Bind[request.Register](c)
 	if err != nil {
 		return err
 	}
 
-	session, err := a.auth.Register(c.Context(), *body)
-	if err != nil {
+	if err := a.auth.Register(c.Context(), *body); err != nil {
 		return translate(err)
 	}
-	return answerSession(c, a.guard, fiber.StatusCreated, session)
+	// The same answer whether the address was free or taken, and no session:
+	// the client signs in with /auth/login.
+	return c.Status(fiber.StatusAccepted).JSON(fiber.Map{"message": RegisteredMessage})
 }
 
 func (a *Controller) Login(c fiber.Ctx) error {
@@ -57,7 +64,13 @@ func (a *Controller) Refresh(c fiber.Ctx) error {
 		return err
 	}
 
-	session, err := a.auth.Refresh(c.Context(), raw)
+	session, err := a.auth.Refresh(c.Context(), raw, c.IP())
+	if errors.Is(err, service.ErrRefreshRaced) {
+		// Another tab rotated the same cookie a moment ago and the browser
+		// already holds its new pair: clearing the cookies here would sign
+		// that browser out. The replay is refused, nothing else.
+		return fiber.NewError(fiber.StatusUnauthorized, "Invalid refresh token.")
+	}
 	if err != nil {
 		if fromCookie {
 			a.guard.ClearSession(c)
@@ -65,7 +78,10 @@ func (a *Controller) Refresh(c fiber.Ctx) error {
 		return translate(err)
 	}
 
-	if fromCookie && a.guard.CookieMode(c) {
+	// A token read from the HttpOnly cookie goes back into the cookie, never
+	// into a body, whatever X-Omega-Auth says: a script on the page must not
+	// be able to trade the cookie for a readable refresh token.
+	if fromCookie {
 		if err := a.guard.SetSession(c, session.Tokens); err != nil {
 			return err
 		}
@@ -89,7 +105,7 @@ func (a *Controller) Logout(c fiber.Ctx) error {
 		return err
 	}
 
-	a.auth.Logout(raw)
+	a.auth.Logout(c.Context(), raw, c.IP())
 	if fromCookie || a.guard.CookiesEnabled() {
 		a.guard.ClearSession(c)
 	}
@@ -215,7 +231,7 @@ func translate(err error) error {
 			"Too many failed attempts for this account. Try again later.")
 	case errors.Is(err, service.ErrUnverifiedProvider):
 		return fiber.NewError(fiber.StatusForbidden,
-			"This provider did not verify your email address. Sign in with your password instead.")
+			"This provider did not verify your email address. Verify it with the provider, or use another way to sign in.")
 	default:
 
 		return err

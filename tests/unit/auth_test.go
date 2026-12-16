@@ -2,6 +2,7 @@ package unit
 
 import (
 	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -74,7 +75,7 @@ func TestAccessTokenIsRefusedAsRefreshToken(t *testing.T) {
 		t.Fatalf("issue: %v", err)
 	}
 
-	if _, err := auth.Verify([]byte(secret), tokens.AccessToken, auth.KindRefresh); err != auth.ErrKind {
+	if _, err := auth.Verify([]byte(secret), tokens.AccessToken, auth.KindRefresh); !errors.Is(err, auth.ErrKind) {
 		t.Errorf("verify = %v, want ErrKind", err)
 	}
 }
@@ -84,7 +85,7 @@ func TestVerifyRejectsAnotherSecret(t *testing.T) {
 
 	tokens, _ := guard.Issue("42", "user")
 
-	if _, err := auth.Verify([]byte("a-different-secret-entirely"), tokens.AccessToken, auth.KindAccess); err != auth.ErrSignature {
+	if _, err := auth.Verify([]byte("a-different-secret-entirely"), tokens.AccessToken, auth.KindAccess); !errors.Is(err, auth.ErrSignature) {
 		t.Errorf("verify = %v, want ErrSignature", err)
 	}
 }
@@ -104,7 +105,7 @@ func TestVerifyRejectsExpiredToken(t *testing.T) {
 		t.Fatalf("sign: %v", err)
 	}
 
-	if _, err := auth.Verify([]byte(secret), stale, auth.KindAccess); err != auth.ErrExpired {
+	if _, err := auth.Verify([]byte(secret), stale, auth.KindAccess); !errors.Is(err, auth.ErrExpired) {
 		t.Errorf("verify = %v, want ErrExpired", err)
 	}
 }
@@ -147,7 +148,7 @@ func TestVerifyRejectsTamperedPayload(t *testing.T) {
 	parts[1] = base64.RawURLEncoding.EncodeToString(
 		[]byte(`{"sub":"42","typ":"access","role":"admin","exp":9999999999}`))
 
-	if _, err := auth.Verify([]byte(secret), strings.Join(parts, "."), auth.KindAccess); err != auth.ErrSignature {
+	if _, err := auth.Verify([]byte(secret), strings.Join(parts, "."), auth.KindAccess); !errors.Is(err, auth.ErrSignature) {
 		t.Errorf("verify = %v, want ErrSignature", err)
 	}
 }

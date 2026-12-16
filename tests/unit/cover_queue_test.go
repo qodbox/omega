@@ -16,7 +16,7 @@ import (
 	"omega/internal/queue"
 )
 
-var aqsCovQueueBoom = errors.New("aqs: panne de la file")
+var errAqsCovQueueBoom = errors.New("aqs: panne de la file")
 
 type aqsCovQueueStore struct {
 	mu        sync.Mutex
@@ -159,7 +159,7 @@ func TestAqsCovWorkAppliesItsDefaultsThenStopsOnAClosedContext(t *testing.T) {
 
 func TestAqsCovWorkStopsWhenTheContextDiesDuringTheClaimBackoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	store := &aqsCovQueueStore{claimErr: aqsCovQueueBoom, onClaim: cancel}
+	store := &aqsCovQueueStore{claimErr: errAqsCovQueueBoom, onClaim: cancel}
 
 	q := queue.New(store)
 	if err := q.Work(ctx, queue.WorkerOptions{Poll: time.Minute, Log: zerolog.Nop()}); err != nil {

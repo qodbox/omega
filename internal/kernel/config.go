@@ -38,7 +38,11 @@ func LoadConfig(dir string) (*Config, error) {
 	}
 
 	for _, file := range files {
-		raw, err := os.ReadFile(file)
+		// file comes from the Glob above: a *.yaml entry of the configuration
+		// directory the operator chose (--config, default "config"). No
+		// request value reaches it, and a deployment may legitimately point a
+		// config file at a mounted secret elsewhere, so it is not root-scoped.
+		raw, err := os.ReadFile(file) //nolint:gosec // G304: operator-chosen config directory, see above.
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", file, err)
 		}

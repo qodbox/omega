@@ -29,7 +29,7 @@ func TestAddressInUseRecognisesABusyPort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 
 	_, err = net.Listen("tcp", listener.Addr().String())
 	if err == nil {
@@ -79,7 +79,7 @@ func TestListenPicksAFreePortAndFallsBack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer first.Close()
+	defer func() { _ = first.Close() }()
 
 	if app.Addr() == "" {
 		t.Error("Addr() est vide")
@@ -92,7 +92,7 @@ func TestListenPicksAFreePortAndFallsBack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second listen: %v", err)
 	}
-	defer second.Close()
+	defer func() { _ = second.Close() }()
 
 	if first.Addr().String() == second.Addr().String() {
 		t.Error("deux ecoutes ont recu la meme adresse")

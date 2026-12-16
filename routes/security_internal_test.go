@@ -57,6 +57,7 @@ func TestCheckOrigin(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		_ = result.Body.Close()
 		if result.StatusCode != want {
 			t.Errorf("Origin %q: status = %d, want %d", origin, result.StatusCode, want)
 		}
@@ -85,6 +86,7 @@ func TestStaticBearer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		_ = result.Body.Close()
 		if result.StatusCode != want {
 			t.Errorf("%q: status = %d, want %d", header, result.StatusCode, want)
 		}

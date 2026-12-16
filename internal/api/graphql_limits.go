@@ -148,51 +148,58 @@ func (m *measure) walk(set *ast.SelectionSet, depth, multiplier int, root bool, 
 	}
 
 	for _, selection := range set.Selections {
+		var err error
 		switch typed := selection.(type) {
 		case *ast.Field:
-			m.fields++
-			m.complexity += multiplier
-			if m.fields > m.limits.MaxFields {
-				return fmt.Errorf("query selects more than %d fields", m.limits.MaxFields)
-			}
-			if m.complexity > m.limits.MaxComplexity {
-				return fmt.Errorf("query is too expensive: estimated cost above %d", m.limits.MaxComplexity)
-			}
-
-			next := multiplier
-			if root && typed.Name != nil && m.lists[typed.Name.Value] {
-				next = multiplier * m.listSize(typed)
-			}
-			if err := m.walk(typed.SelectionSet, depth+1, next, false, visiting); err != nil {
-				return err
-			}
-
+			err = m.field(typed, depth, multiplier, root, visiting)
 		case *ast.InlineFragment:
-			if err := m.walk(typed.SelectionSet, depth, multiplier, root, visiting); err != nil {
-				return err
-			}
-
+			err = m.walk(typed.SelectionSet, depth, multiplier, root, visiting)
 		case *ast.FragmentSpread:
-			if typed.Name == nil {
-				continue
-			}
-			name := typed.Name.Value
-			if visiting[name] {
-				return fmt.Errorf("fragment %s spreads itself", name)
-			}
-			fragment := m.fragments[name]
-			if fragment == nil {
-				continue
-			}
-			visiting[name] = true
-			err := m.walk(fragment.SelectionSet, depth, multiplier, root, visiting)
-			delete(visiting, name)
-			if err != nil {
-				return err
-			}
+			err = m.spread(typed, depth, multiplier, root, visiting)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// field counts one field against the limits, then walks its selection one
+// level deeper; a root list multiplies the cost of what it selects.
+func (m *measure) field(field *ast.Field, depth, multiplier int, root bool, visiting map[string]bool) error {
+	m.fields++
+	m.complexity += multiplier
+	if m.fields > m.limits.MaxFields {
+		return fmt.Errorf("query selects more than %d fields", m.limits.MaxFields)
+	}
+	if m.complexity > m.limits.MaxComplexity {
+		return fmt.Errorf("query is too expensive: estimated cost above %d", m.limits.MaxComplexity)
+	}
+
+	next := multiplier
+	if root && field.Name != nil && m.lists[field.Name.Value] {
+		next = multiplier * m.listSize(field)
+	}
+	return m.walk(field.SelectionSet, depth+1, next, false, visiting)
+}
+
+// spread expands a named fragment in place, refusing one that spreads itself.
+func (m *measure) spread(spread *ast.FragmentSpread, depth, multiplier int, root bool, visiting map[string]bool) error {
+	if spread.Name == nil {
+		return nil
+	}
+	name := spread.Name.Value
+	if visiting[name] {
+		return fmt.Errorf("fragment %s spreads itself", name)
+	}
+	fragment := m.fragments[name]
+	if fragment == nil {
+		return nil
+	}
+	visiting[name] = true
+	err := m.walk(fragment.SelectionSet, depth, multiplier, root, visiting)
+	delete(visiting, name)
+	return err
 }
 
 // listSize is the number of rows a list field may return: its limit argument,

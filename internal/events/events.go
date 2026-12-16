@@ -63,7 +63,9 @@ func (b *Bus) Emit(ctx context.Context, event string, payload any) error {
 			b.pending.Add(1)
 			go func(listener named) {
 				defer b.pending.Done()
-				b.call(context.WithoutCancel(ctx), event, listener, payload)
+				// Nobody waits for an async listener: call has already
+				// logged its error (or panic) with the event and listener.
+				_ = b.call(context.WithoutCancel(ctx), event, listener, payload)
 			}(listener)
 			continue
 		}

@@ -194,7 +194,7 @@ func dialect(query *gorm.DB) string {
 	if query == nil || query.Dialector == nil {
 		return ""
 	}
-	return query.Dialector.Name()
+	return query.Name()
 }
 
 // exactDigits is the number of significant digits a decimal column keeps

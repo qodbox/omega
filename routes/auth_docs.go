@@ -3,6 +3,7 @@ package routes
 import (
 	"strings"
 
+	controller "omega/app/controllers/auth"
 	"omega/internal/api"
 )
 
@@ -48,7 +49,9 @@ var (
 // read the session cookies.
 const cookieModeNote = " In cookie mode (the default for browsers) the answer sets omega_access " +
 	"(HttpOnly, Path=/), omega_refresh (HttpOnly, SameSite=Strict, Path=/api/auth) and the readable " +
-	"omega_csrf cookie, and the body carries no token."
+	"omega_csrf cookie, and the body carries no token. Cookie mode needs a request another site " +
+	"could not forge: a JSON body, or the X-CSRF-Token header; a form post or a request the " +
+	"browser marks cross-site gets the bearer body and no cookie."
 
 func csrfFailure() api.Response {
 	return api.Failure("Cookie mode: CSRF token missing or invalid.")
@@ -78,18 +81,23 @@ func tokens(description string) api.Response {
 func documentAuth(registry *api.Registry, providers []string) {
 	registry.Document("/auth/register", api.PathItem{
 		Post: (&api.Operation{
-			Tags:        []string{"auth"},
-			Summary:     "Create an account",
-			Description: "Answers with the new user and a fresh token pair." + cookieModeNote,
+			Tags:    []string{"auth"},
+			Summary: "Create an account",
+			Description: "Creates the account if the address has none, then answers 202 with the same " +
+				"message whether the address was free or already taken: registration does not tell " +
+				"whether an address has an account. A taken address is left untouched. No session is " +
+				"opened (no token, no cookie): sign in with /auth/login afterwards. An invalid payload " +
+				"still gets 422.",
 			OperationID: "auth.register",
-			Parameters:  []api.Parameter{modeHeader},
 			RequestBody: api.Body(api.Object(map[string]*api.Schema{
 				"name":     {Type: "string", MaxLength: 120},
 				"email":    emailSchema,
 				"password": passwordSchema,
 			}, "name", "email", "password")),
 			Responses: map[string]api.Response{
-				"201": session("The account and its tokens"),
+				"202": api.JSON("Registration received, whatever the address", api.Object(map[string]*api.Schema{
+					"message": {Type: "string", Examples: []any{controller.RegisteredMessage}},
+				}, "message")),
 				"422": validationFailure(),
 			},
 		}).Public(),
@@ -123,8 +131,9 @@ func documentAuth(registry *api.Registry, providers []string) {
 				"is single-use: replaying one that has already been spent is refused, and revokes " +
 				"every session of the same sign-in. Cookie mode reads the token from the " +
 				"omega_refresh cookie (send no body, and the X-CSRF-Token header), answers the " +
-				"cookie-mode session body and sets fresh cookies; a bearer client sends " +
-				"refresh_token in the body and gets `tokens` back.",
+				"cookie-mode session body and sets fresh cookies, never tokens in the body, " +
+				"whatever X-Omega-Auth says; a bearer client sends refresh_token in the body and " +
+				"gets `tokens` back. A sign-in lives at most auth.max_session, rotations included.",
 			OperationID: "auth.refresh",
 			Parameters:  []api.Parameter{csrfHeader},
 			RequestBody: optionalBody(api.Object(map[string]*api.Schema{
@@ -149,8 +158,8 @@ func documentAuth(registry *api.Registry, providers []string) {
 			Summary: "Sign out",
 			Description: "Retires the refresh token and every token rotated from the same sign-in. " +
 				"Cookie mode reads it from the omega_refresh cookie (send no body, and the " +
-				"X-CSRF-Token header) and expires the three cookies. The access token keeps " +
-				"working until it expires; /auth/logout-all refuses it at once.",
+				"X-CSRF-Token header) and expires the three cookies. The access tokens of that " +
+				"sign-in are refused from the next request on; /auth/logout-all ends every sign-in.",
 			OperationID: "auth.logout",
 			Parameters:  []api.Parameter{csrfHeader},
 			RequestBody: optionalBody(api.Object(map[string]*api.Schema{

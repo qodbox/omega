@@ -44,9 +44,14 @@ func TestSocketSubscribesAndUnsubscribesItsChannels(t *testing.T) {
 	client := hub.subscribe(nil)
 	t.Cleanup(func() { hub.unsubscribe(client) })
 
-	socket := &Socket{client: client, hub: hub}
+	socket := &Socket{client: client, hub: hub, grant: Grant{Channels: []string{"factures"}}}
 
-	socket.Subscribe("factures")
+	if socket.Subscribe("autre") {
+		t.Fatal("a channel outside the grant was subscribed")
+	}
+	if !socket.Subscribe("factures") {
+		t.Fatal("a granted channel was refused")
+	}
 	if hub.Publish("factures", "tick", 1) != 1 {
 		t.Fatal("le canal souscrit ne recoit rien")
 	}

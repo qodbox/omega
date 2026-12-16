@@ -136,7 +136,7 @@ func hardCall(t *testing.T, app *fiber.App, actor, method, path, payload string)
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, path, err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 
 	raw, _ := io.ReadAll(response.Body)
 	body := map[string]any{}
@@ -956,7 +956,7 @@ func guardCall(t *testing.T, app *fiber.App, path, contentType, body string) (in
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	raw, _ := io.ReadAll(response.Body)
 	return response.StatusCode, string(raw)
 }

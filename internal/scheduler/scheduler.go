@@ -326,7 +326,9 @@ func nextDaily(from time.Time, clock string) time.Time {
 
 	next := time.Date(from.Year(), from.Month(), from.Day(), hour, minute, 0, 0, from.Location())
 	if !next.After(from) {
-		next = next.Add(24 * time.Hour)
+		// The next calendar day, not 24 hours later: across a daylight
+		// saving change, 24 hours lands an hour off the wall clock time.
+		next = time.Date(from.Year(), from.Month(), from.Day()+1, hour, minute, 0, 0, from.Location())
 	}
 	return next
 }

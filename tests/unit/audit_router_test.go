@@ -42,6 +42,7 @@ func statusOf(t *testing.T, app *fiber.App, path string) int {
 	if err != nil {
 		t.Fatalf("GET %s: %v", path, err)
 	}
+	defer func() { _ = response.Body.Close() }()
 	return response.StatusCode
 }
 

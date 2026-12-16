@@ -38,17 +38,19 @@ func RequestLogger(log zerolog.Logger, pretty bool) fiber.Handler {
 		}
 
 		if pretty {
-			event.Msg(requestLine(c.Method(), c.OriginalURL(), status, elapsed))
+			event.Msg(requestLine(c.Method(), loggedURL(c), status, elapsed))
 			return err
 		}
 
 		event.
 			Str("method", c.Method()).
-			Str("path", c.OriginalURL()).
+			// The query is logged with its credentials redacted (RedactURL).
+			Str("path", loggedURL(c)).
 			Int("status", status).
 			Dur("duration", elapsed).
 			Str("ip", c.IP()).
 			Str("request_id", requestID(c)).
+			Str("user_id", actorOf(c)).
 			Msg("request")
 
 		return err

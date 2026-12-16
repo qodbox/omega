@@ -12,10 +12,11 @@ package queue
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+	"math/big"
 	"sort"
 	"strings"
 	"sync"
@@ -232,7 +233,22 @@ func backoff(attempt int) time.Duration {
 	if attempt >= 0 && attempt < 20 {
 		wait = min(backoffBase<<attempt, backoffCap)
 	}
-	return wait - time.Duration(rand.Int64N(int64(wait/5)+1))
+	return wait - jitter(wait/5)
+}
+
+// jitter is a uniform duration in [0, limit]. It only spreads retries in
+// time, nothing secret depends on it, but crypto/rand costs nothing here and
+// needs no seeding. Should the system source fail, the retry simply goes
+// without jitter.
+func jitter(limit time.Duration) time.Duration {
+	if limit <= 0 {
+		return 0
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(limit)+1))
+	if err != nil {
+		return 0
+	}
+	return time.Duration(n.Int64())
 }
 
 // failure turns a handler error into what is stored in last_error: never the

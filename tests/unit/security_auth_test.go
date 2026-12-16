@@ -2,6 +2,7 @@ package unit
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -187,15 +188,20 @@ func guardedApp(guard *auth.Guard) *fiber.App {
 	return app
 }
 
-func call(t *testing.T, app *fiber.App, request *http.Request) (int, string, *http.Response) {
+// call runs the request and answers its status, its body and the cookies it
+// set. The response is read in full and closed here.
+func call(t *testing.T, app *fiber.App, request *http.Request) (int, string, []*http.Cookie) {
 	t.Helper()
 	result, err := app.Test(request, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := make([]byte, 512)
-	n, _ := result.Body.Read(raw)
-	return result.StatusCode, string(raw[:n]), result
+	defer func() { _ = result.Body.Close() }()
+	raw, err := io.ReadAll(result.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result.StatusCode, string(raw), result.Cookies()
 }
 
 func TestStaleTokenVersionIsRefusedAndTheRoleIsReadFromTheUser(t *testing.T) {
@@ -267,6 +273,17 @@ func cookieGuard() *auth.Guard {
 	})
 }
 
+// sendCookie appends a name=value pair to the request's Cookie header, which
+// is all a browser sends back: Secure, HttpOnly and SameSite are Set-Cookie
+// attributes, decided by the server, never part of a request.
+func sendCookie(request *http.Request, name, value string) {
+	pair := name + "=" + value
+	if existing := request.Header.Get("Cookie"); existing != "" {
+		pair = existing + "; " + pair
+	}
+	request.Header.Set("Cookie", pair)
+}
+
 func TestCookieTransportAndCSRF(t *testing.T) {
 	guard := cookieGuard()
 	app := guardedApp(guard)
@@ -274,9 +291,9 @@ func TestCookieTransportAndCSRF(t *testing.T) {
 
 	withCookies := func(method, path, csrf string) *http.Request {
 		request := httptest.NewRequest(method, path, nil)
-		request.AddCookie(&http.Cookie{Name: auth.CookieAccess, Value: tokens.AccessToken})
-		request.AddCookie(&http.Cookie{Name: auth.CookieRefresh, Value: tokens.RefreshToken})
-		request.AddCookie(&http.Cookie{Name: auth.CookieCSRF, Value: "the-csrf-token"})
+		sendCookie(request, auth.CookieAccess, tokens.AccessToken)
+		sendCookie(request, auth.CookieRefresh, tokens.RefreshToken)
+		sendCookie(request, auth.CookieCSRF, "the-csrf-token")
 		if csrf != "" {
 			request.Header.Set(auth.HeaderCSRF, csrf)
 		}
@@ -314,37 +331,52 @@ func TestCookieTransportAndCSRF(t *testing.T) {
 }
 
 func TestSessionCookiesCarryTheirAttributes(t *testing.T) {
-	guard := cookieGuard()
-	app := guardedApp(guard)
+	app := guardedApp(cookieGuard())
 
+	t.Run("issued", func(t *testing.T) { assertIssuedSessionCookies(t, app) })
+	t.Run("bearer header", func(t *testing.T) {
+		bearer := httptest.NewRequest(http.MethodPost, "/session", nil)
+		bearer.Header.Set(auth.HeaderMode, "Bearer")
+		if _, body, _ := call(t, app, bearer); body != "bearer" {
+			t.Errorf("X-Omega-Auth: Bearer ignored: %q", body)
+		}
+	})
+	t.Run("cleared", func(t *testing.T) { assertClearedSessionCookies(t, app) })
+}
+
+// assertIssuedSessionCookies checks the attributes cookieGuard puts on the
+// three session cookies.
+func assertIssuedSessionCookies(t *testing.T, app *fiber.App) {
+	t.Helper()
 	_, _, result := call(t, app, httptest.NewRequest(http.MethodPost, "/session", nil))
 	found := map[string]*http.Cookie{}
-	for _, cookie := range result.Cookies() {
+	for _, cookie := range result {
 		found[cookie.Name] = cookie
 	}
 
-	access, refresh, csrf := found[auth.CookieAccess], found[auth.CookieRefresh], found[auth.CookieCSRF]
-	if access == nil || !access.HttpOnly || !access.Secure || access.Domain != "example.test" || access.MaxAge != 60 || access.SameSite != http.SameSiteStrictMode {
+	access := found[auth.CookieAccess]
+	if access == nil || !access.HttpOnly || !access.Secure || access.Domain != "example.test" {
 		t.Errorf("access = %+v", access)
+	} else if access.MaxAge != 60 || access.SameSite != http.SameSiteStrictMode {
+		t.Errorf("access lifetime or SameSite = %+v", access)
 	}
+	refresh := found[auth.CookieRefresh]
 	if refresh == nil || refresh.Path != auth.RefreshPath || refresh.MaxAge != 3600 || refresh.SameSite != http.SameSiteStrictMode {
 		t.Errorf("refresh = %+v", refresh)
 	}
-	if csrf == nil || csrf.HttpOnly {
+	if csrf := found[auth.CookieCSRF]; csrf == nil || csrf.HttpOnly {
 		t.Errorf("csrf = %+v", csrf)
 	}
+}
 
-	bearer := httptest.NewRequest(http.MethodPost, "/session", nil)
-	bearer.Header.Set(auth.HeaderMode, "Bearer")
-	if _, body, _ := call(t, app, bearer); body != "bearer" {
-		t.Errorf("X-Omega-Auth: Bearer ignored: %q", body)
-	}
-
+// assertClearedSessionCookies checks that signing out expires all three.
+func assertClearedSessionCookies(t *testing.T, app *fiber.App) {
+	t.Helper()
 	_, _, cleared := call(t, app, httptest.NewRequest(http.MethodPost, "/clear", nil))
-	if len(cleared.Cookies()) != 3 {
-		t.Fatalf("cleared %d cookies, want 3", len(cleared.Cookies()))
+	if len(cleared) != 3 {
+		t.Fatalf("cleared %d cookies, want 3", len(cleared))
 	}
-	for _, cookie := range cleared.Cookies() {
+	for _, cookie := range cleared {
 		if cookie.MaxAge >= 0 {
 			t.Errorf("%s not expired", cookie.Name)
 		}
@@ -355,7 +387,7 @@ func TestSameSiteNoneAndLaxSpellings(t *testing.T) {
 	for setting, want := range map[string]http.SameSite{"None": http.SameSiteNoneMode, "": http.SameSiteLaxMode} {
 		guard := auth.New(auth.Config{Secret: secret, Cookies: auth.Cookies{Enabled: true, Secure: true, SameSite: setting}})
 		_, _, result := call(t, guardedApp(guard), httptest.NewRequest(http.MethodGet, "/csrf", nil))
-		if cookies := result.Cookies(); len(cookies) != 1 || cookies[0].SameSite != want {
+		if cookies := result; len(cookies) != 1 || cookies[0].SameSite != want {
 			t.Errorf("%q: %+v", setting, cookies)
 		}
 	}
@@ -366,7 +398,7 @@ func TestCookiesAreIgnoredWhenTheTransportIsOff(t *testing.T) {
 	tokens, _ := guard.Issue("7", "user")
 
 	request := httptest.NewRequest(http.MethodGet, "/me", nil)
-	request.AddCookie(&http.Cookie{Name: auth.CookieAccess, Value: tokens.AccessToken})
+	sendCookie(request, auth.CookieAccess, tokens.AccessToken)
 	if status, _, _ := call(t, guardedApp(guard), request); status != http.StatusUnauthorized {
 		t.Errorf("status = %d, want 401", status)
 	}

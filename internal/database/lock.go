@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -45,7 +46,7 @@ func WithMigrationLock(db *gorm.DB, fn func() error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), LockTimeout)
 	defer cancel()
 
-	switch strings.ToLower(db.Dialector.Name()) {
+	switch strings.ToLower(db.Name()) {
 	case "postgres":
 		return withSessionLock(ctx, db, fn,
 			func(conn *sql.Conn) (bool, error) {
@@ -106,7 +107,9 @@ func withSessionLock(ctx context.Context, db *gorm.DB, fn func() error,
 	if err != nil {
 		return fmt.Errorf("database: migration lock: %w", err)
 	}
-	defer conn.Close()
+	// The lock is released explicitly below; closing only returns the
+	// connection to the pool, and a failure there leaves nothing to undo.
+	defer func() { _ = conn.Close() }()
 
 	for {
 		acquired, err := try(conn)
@@ -133,30 +136,46 @@ func withSessionLock(ctx context.Context, db *gorm.DB, fn func() error,
 // withLockFile serialises SQLite migrations across processes with a lock file
 // created exclusively next to the database. An in-memory database is private
 // to its process, so the process mutex is enough there.
+//
+// Every file operation goes through an os.Root opened on the database's own
+// directory: the lock can only ever be created, touched or removed there,
+// whatever name the database reports.
 func withLockFile(ctx context.Context, db *gorm.DB, fn func() error) error {
 	path, err := sqliteFile(db)
 	if err != nil || path == "" {
 		return fn()
 	}
+	dir, lock, err := lockFileLocation(path)
+	if err != nil {
+		return fmt.Errorf("database: migration lock: %w", err)
+	}
 
-	lock := path + ".migrate.lock"
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("database: migration lock: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	shown := filepath.Join(dir, lock)
 	for {
-		file, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		file, err := root.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
-			fmt.Fprintf(file, "%d\n", os.Getpid())
+			// The pid is only a hint for a person looking at a stale lock:
+			// holding the file is what locks, so a failed write changes nothing.
+			_, _ = fmt.Fprintf(file, "%d\n", os.Getpid())
 			_ = file.Close()
 			break
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("database: migration lock: %w", err)
 		}
-		if info, statErr := os.Stat(lock); statErr == nil && time.Since(info.ModTime()) > lockFileStale {
-			_ = os.Remove(lock)
+		if info, statErr := root.Stat(lock); statErr == nil && time.Since(info.ModTime()) > lockFileStale {
+			_ = root.Remove(lock)
 			continue
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w (%s)", ErrLockTimeout, lock)
+			return fmt.Errorf("%w (%s)", ErrLockTimeout, shown)
 		case <-time.After(lockPoll):
 		}
 	}
@@ -173,17 +192,36 @@ func withLockFile(ctx context.Context, db *gorm.DB, fn func() error) error {
 			case <-stop:
 				return
 			case now := <-ticker.C:
-				_ = os.Chtimes(lock, now, now)
+				_ = root.Chtimes(lock, now, now)
 			}
 		}
 	}()
 	defer func() {
 		close(stop)
 		touching.Wait()
-		_ = os.Remove(lock)
+		_ = root.Remove(lock)
 	}()
 
 	return fn()
+}
+
+// errLockPath reports a database file name the lock file cannot sit next to.
+var errLockPath = errors.New("the SQLite database path is not an absolute file path")
+
+// lockFileLocation splits the database file SQLite reports into the
+// directory the lock lives in and the lock's own name. SQLite reports the
+// full path of a file database (PRAGMA database_list); anything else, a
+// relative name or a bare directory, is refused rather than guessed at.
+func lockFileLocation(path string) (dir, name string, err error) {
+	if strings.ContainsRune(path, 0) || !filepath.IsAbs(path) || strings.HasSuffix(path, string(filepath.Separator)) {
+		return "", "", errLockPath
+	}
+	clean := filepath.Clean(path)
+	dir, base := filepath.Split(clean)
+	if base == "" || base == "." || base == ".." {
+		return "", "", errLockPath
+	}
+	return filepath.Clean(dir), base + ".migrate.lock", nil
 }
 
 func sqliteFile(db *gorm.DB) (string, error) {

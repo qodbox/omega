@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -15,17 +16,25 @@ type gormLogger struct {
 	log   zerolog.Logger
 	level gormlogger.LogLevel
 	slow  time.Duration
+	// secrets are removed from every line: GORM logs a failed connection
+	// with the driver's error, which some drivers build from the DSN.
+	secrets []string
 }
 
-func newGormLogger(log zerolog.Logger, level string, slow time.Duration) gormlogger.Interface {
+func newGormLogger(log zerolog.Logger, level string, slow time.Duration, secrets ...string) gormlogger.Interface {
 	if slow <= 0 {
 		slow = 200 * time.Millisecond
 	}
 	return &gormLogger{
-		log:   log.With().Str("component", "gorm").Logger(),
-		level: parseGormLevel(level),
-		slow:  slow,
+		log:     log.With().Str("component", "gorm").Logger(),
+		level:   parseGormLevel(level),
+		slow:    slow,
+		secrets: secrets,
 	}
+}
+
+func (l *gormLogger) clean(msg string, data []any) string {
+	return redact(fmt.Sprintf(msg, data...), l.secrets)
 }
 
 func parseGormLevel(name string) gormlogger.LogLevel {
@@ -49,19 +58,19 @@ func (l *gormLogger) LogMode(level gormlogger.LogLevel) gormlogger.Interface {
 
 func (l *gormLogger) Info(_ context.Context, msg string, data ...any) {
 	if l.level >= gormlogger.Info {
-		l.log.Info().Msgf(msg, data...)
+		l.log.Info().Msg(l.clean(msg, data))
 	}
 }
 
 func (l *gormLogger) Warn(_ context.Context, msg string, data ...any) {
 	if l.level >= gormlogger.Warn {
-		l.log.Warn().Msgf(msg, data...)
+		l.log.Warn().Msg(l.clean(msg, data))
 	}
 }
 
 func (l *gormLogger) Error(_ context.Context, msg string, data ...any) {
 	if l.level >= gormlogger.Error {
-		l.log.Error().Msgf(msg, data...)
+		l.log.Error().Msg(l.clean(msg, data))
 	}
 }
 
@@ -75,7 +84,7 @@ func (l *gormLogger) Trace(_ context.Context, begin time.Time, fc func() (string
 
 	switch {
 	case err != nil && !errors.Is(err, gorm.ErrRecordNotFound) && l.level >= gormlogger.Error:
-		l.log.Error().Err(err).Dur("elapsed", elapsed).Int64("rows", rows).Str("sql", sql).Msg("query failed")
+		l.log.Error().Err(redactError(err, l.secrets)).Dur("elapsed", elapsed).Int64("rows", rows).Str("sql", sql).Msg("query failed")
 	case elapsed > l.slow && l.level >= gormlogger.Warn:
 		l.log.Warn().Dur("elapsed", elapsed).Int64("rows", rows).Str("sql", sql).Msg("slow query")
 	case l.level >= gormlogger.Info:

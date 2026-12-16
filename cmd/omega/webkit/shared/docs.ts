@@ -466,7 +466,7 @@ DELETE    /api/posts/:id    api.posts.destroy`,
         heading: "The routes",
         columns: ["Route", "What it does"],
         rows: [
-          ["POST /api/auth/register", "create an account, returns a token pair"],
+          ["POST /api/auth/register", "create an account: 202 whatever the address, no session, sign in next"],
           ["POST /api/auth/login", "exchange credentials for a token pair"],
           ["POST /api/auth/refresh", "spend a refresh token, get a new pair"],
           ["POST /api/auth/logout", "retire the refresh token"],

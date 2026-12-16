@@ -53,7 +53,7 @@ func TestMustResolveReturnsOrPanics(t *testing.T) {
 }
 
 func TestGlobalContainerIsASingleton(t *testing.T) {
-	if Global() != Global() {
+	if first, second := Global(), Global(); first != second {
 		t.Error("Global() renvoie deux conteneurs differents")
 	}
 }

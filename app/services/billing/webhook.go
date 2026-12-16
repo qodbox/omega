@@ -78,7 +78,7 @@ func (s *Service) Handle(ctx context.Context, event billing.Event) error {
 		if event.Type == "customer.subscription.deleted" && subscription.Status == "" {
 			subscription.Status = "canceled"
 		}
-		return s.apply(ctx, tx, userID, subscription)
+		return s.apply(ctx, tx, userID, subscription, event.Created)
 	})
 }
 
@@ -118,30 +118,112 @@ func (s *Service) owner(tx *gorm.DB, raw json.RawMessage, customerID string) (ui
 	return 0, fmt.Errorf("services: no user matches Stripe customer %q", customerID)
 }
 
+// terminal reports a status a Stripe subscription never leaves: a canceled or
+// expired subscription is not revived, a new one is created instead.
+func terminal(status string) bool {
+	switch status {
+	case "canceled", "incomplete_expired":
+		return true
+	}
+	return false
+}
+
 // apply writes Stripe's state onto the local row, creating it if this is the
 // first time we hear about the subscription.
-func (s *Service) apply(ctx context.Context, tx *gorm.DB, userID uint, remote billing.Subscription) error {
-	row := models.BillingSubscription{
-		UserID:            userID,
-		StripeID:          remote.ID,
-		CustomerID:        remote.CustomerID,
-		Status:            remote.Status,
-		PriceID:           remote.PriceID(),
-		Plan:              s.settings.PlanForPrice(remote.PriceID()),
-		Currency:          strings.ToUpper(remote.Currency),
-		CancelAtPeriodEnd: remote.CancelAtPeriodEnd,
-		CurrentPeriodEnd:  remote.PeriodEnd(),
-		EndedAt:           remote.Ended(),
+//
+// Stripe delivers events out of order often enough to matter, and two rules
+// keep a late event from rewriting a newer state:
+//
+//   - a terminal status is final at Stripe, so a row that reached one is never
+//     moved back to a live status by a late event: that would hand the plan
+//     back for free;
+//   - eventAt is the Stripe event's created time (Stripe's clock, in seconds).
+//     The row remembers the newest one applied, and a non-terminal event older
+//     than it is ignored: an "updated" saying past_due must not overwrite the
+//     "updated" that already said active again. A terminal event is applied
+//     whatever its age, since nothing comes after it.
+//
+// eventAt is 0 when the state comes from an API answer rather than an event:
+// it is applied (it is Stripe's current state), and the stored time is left as
+// it is, because comparing our clock with Stripe's would drop genuine events
+// whenever the two drift. Events created in the same second as the stored one
+// are applied: Stripe gives no finer order.
+//
+// The row is locked while the decision is made, so two deliveries of events
+// for the same subscription are serialised; when both find no row, the one
+// that loses the insert re-reads the winner's row and goes through the same
+// comparison.
+func (s *Service) apply(ctx context.Context, tx *gorm.DB, userID uint, remote billing.Subscription, eventAt int64) error {
+	tx = tx.WithContext(ctx)
+
+	existing, found, err := lockSubscription(tx, remote.ID)
+	if err != nil {
+		return err
 	}
 
-	// Stripe delivers events out of order often enough to matter. Upserting on
-	// the subscription id keeps one row per subscription whichever event lands
-	// first, and the columns listed are exactly the ones Stripe owns.
-	return tx.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "stripe_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{
-			"user_id", "customer_id", "status", "price_id", "plan",
-			"cancel_at_period_end", "current_period_end", "ended_at", "updated_at",
-		}),
-	}).Create(&row).Error
+	if !found {
+		row := models.BillingSubscription{
+			UserID:            userID,
+			StripeID:          remote.ID,
+			CustomerID:        remote.CustomerID,
+			Status:            remote.Status,
+			PriceID:           remote.PriceID(),
+			Plan:              s.settings.PlanForPrice(remote.PriceID()),
+			Currency:          strings.ToUpper(remote.Currency),
+			CancelAtPeriodEnd: remote.CancelAtPeriodEnd,
+			CurrentPeriodEnd:  remote.PeriodEnd(),
+			EndedAt:           remote.Ended(),
+			StripeEventAt:     max(eventAt, 0),
+		}
+		created := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+		if created.Error != nil {
+			return created.Error
+		}
+		if created.RowsAffected == 1 {
+			return nil
+		}
+		// Another delivery inserted the row in the meantime: decide against it.
+		existing, found, err = lockSubscription(tx, remote.ID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("services: subscription %q neither inserted nor found", remote.ID)
+		}
+	}
+
+	if !terminal(remote.Status) {
+		if terminal(existing.Status) {
+			return nil
+		}
+		if eventAt > 0 && eventAt < existing.StripeEventAt {
+			return nil
+		}
+	}
+
+	// The columns written are exactly the ones Stripe owns.
+	return tx.Model(&models.BillingSubscription{}).Where("id = ?", existing.ID).Updates(map[string]any{
+		"user_id":              userID,
+		"customer_id":          remote.CustomerID,
+		"status":               remote.Status,
+		"price_id":             remote.PriceID(),
+		"plan":                 s.settings.PlanForPrice(remote.PriceID()),
+		"cancel_at_period_end": remote.CancelAtPeriodEnd,
+		"current_period_end":   remote.PeriodEnd(),
+		"ended_at":             remote.Ended(),
+		"stripe_event_at":      max(existing.StripeEventAt, eventAt),
+		"updated_at":           time.Now().UTC(),
+	}).Error
+}
+
+// lockSubscription reads a subscription row for update. Find, not Take: a
+// missing row is an expected answer here, not an error worth logging.
+func lockSubscription(tx *gorm.DB, stripeID string) (models.BillingSubscription, bool, error) {
+	var existing models.BillingSubscription
+	result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("stripe_id = ?", stripeID).Limit(1).Find(&existing)
+	if result.Error != nil {
+		return models.BillingSubscription{}, false, result.Error
+	}
+	return existing, result.RowsAffected == 1, nil
 }

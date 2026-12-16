@@ -110,7 +110,7 @@ func TestServeRefusesPendingMigrationsInProduction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer app.Shutdown()
+	defer shutdown(app)
 	if err := ensureMigrated(app); err != nil {
 		t.Errorf("a migrated database was refused: %v", err)
 	}
@@ -131,12 +131,15 @@ func TestTheWorkerServesItsMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer app.Shutdown()
+	defer shutdown(app)
 	if _, err := database.Migrate(app.DB); err != nil {
 		t.Fatal(err)
 	}
 
-	stop := serveMetrics(addr, app)
+	stop, err := serveMetrics(addr, app)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer stop()
 
 	var body []byte

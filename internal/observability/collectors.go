@@ -6,8 +6,9 @@ import (
 )
 
 // Collector appends its own series, already in the Prometheus text format, to
-// the /metrics output. The queue registers one for its counters and depth.
-type Collector func(w io.Writer)
+// the /metrics output. The queue registers one for its counters and depth. It
+// returns the error of its writes.
+type Collector func(w io.Writer) error
 
 var (
 	collectorsMu sync.RWMutex
@@ -27,6 +28,11 @@ func (m *Metrics) renderCollectors(w io.Writer) {
 	collectorsMu.RUnlock()
 
 	for _, collector := range registered {
-		collector(w)
+		if err := collector(w); err != nil {
+			// The output is a strings.Builder today, which cannot fail; a
+			// writer that does is broken for the collectors after this one
+			// too, and the scrape is incomplete either way.
+			return
+		}
 	}
 }

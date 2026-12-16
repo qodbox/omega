@@ -5,6 +5,7 @@ import (
 
 	"omega"
 	controller "omega/app/controllers/currency"
+	currencyservice "omega/app/services/currency"
 	"omega/internal/api"
 	jwt "omega/internal/auth"
 )
@@ -13,7 +14,7 @@ import (
 // one. Both exist whether or not billing is enabled: reading figures in one's
 // own currency is not a billing feature.
 func registerCurrency(app *omega.App, group fiber.Router, guard *jwt.Guard, registry *api.Registry) {
-	local := controller.NewController(app.DB, app.Currency, guard)
+	local := controller.NewController(currencyservice.NewService(app.DB, app.Currency), app.Currency, guard)
 
 	group.Get("/currencies", local.Catalogue).Name("currencies.index")
 	group.Put("/settings/currency", guard.Required(), local.Choose).Name("settings.currency")

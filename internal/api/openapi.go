@@ -75,7 +75,7 @@ func (r *Registry) OpenAPI(title, version, server string) Spec {
 					Type:         "http",
 					Scheme:       "bearer",
 					BearerFormat: "JWT",
-					Description:  "The access_token returned by /auth/login, /auth/register or /auth/refresh.",
+					Description:  "The access_token returned by /auth/login or /auth/refresh.",
 				},
 			},
 		},

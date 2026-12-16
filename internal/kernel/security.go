@@ -1,7 +1,10 @@
 package kernel
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -23,9 +26,13 @@ const PermissionsPolicy = "accelerometer=(), camera=(), geolocation=(), gyroscop
 // HSTS is sent outside local development: two years, subdomains included.
 const HSTS = "max-age=63072000; includeSubDomains"
 
-// securityHeaders sets the browser hardening headers on every answer. The
-// strict CSP applies to the API (/api, /graphql); other paths, such as a
-// single-page application served from the same binary, set their own.
+// securityHeaders sets the browser hardening headers on every answer. Every
+// answer starts with APICSP: JSON under /api and /graphql, the error
+// handler's answer, the root of a process that serves no page, any unknown
+// path. A handler may replace it with its own (the API consoles do). An HTML
+// page that kept it (a single-page application served through Router.Static)
+// gets PageCSP instead, fitted to its inline scripts; a script outside the
+// API loses it, since a policy on a script would bind a worker it starts.
 func securityHeaders(conf *Config) fiber.Handler {
 	headers := helmet.New(helmet.Config{
 		ContentTypeNosniff:        "nosniff",
@@ -46,16 +53,74 @@ func securityHeaders(conf *Config) fiber.Handler {
 		if hsts {
 			c.Set(fiber.HeaderStrictTransportSecurity, HSTS)
 		}
-		if isAPIPath(c.Path()) {
-			c.Set(fiber.HeaderContentSecurityPolicy, APICSP)
+		api := isAPIPath(c.Path())
+		c.Set(fiber.HeaderContentSecurityPolicy, APICSP)
+
+		if err := headers(c); err != nil {
+			// The error handler answers JSON, under the closed policy.
+			return err
 		}
-		return headers(c)
+		if string(c.Response().Header.Peek(fiber.HeaderContentSecurityPolicy)) != APICSP {
+			return nil
+		}
+		switch {
+		case isHTML(c):
+			c.Set(fiber.HeaderContentSecurityPolicy, PageCSP(string(c.Response().Body())))
+		case !api && isScript(c):
+			c.Response().Header.Del(fiber.HeaderContentSecurityPolicy)
+		}
+		return nil
 	}
+}
+
+func isHTML(c fiber.Ctx) bool {
+	return strings.HasPrefix(strings.ToLower(string(c.Response().Header.ContentType())), "text/html")
+}
+
+func isScript(c fiber.Ctx) bool {
+	return strings.Contains(strings.ToLower(string(c.Response().Header.ContentType())), "javascript")
 }
 
 func isAPIPath(path string) bool {
 	return path == "/api" || strings.HasPrefix(path, "/api/") ||
 		path == "/graphql" || strings.HasPrefix(path, "/graphql/")
+}
+
+// inlineScript matches a <script> element and its body; the attributes tell
+// an external or a data script apart from one the browser runs inline.
+var inlineScript = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)
+
+var dataScript = regexp.MustCompile(`(?i)\btype\s*=\s*["']?(application/(ld\+)?json|importmap)`)
+
+var srcAttribute = regexp.MustCompile(`(?i)\bsrc\s*=`)
+
+// PageCSP is the policy of an HTML page that did not choose its own: scripts
+// from this origin plus the page's own inline scripts (pinned by hash),
+// requests to this origin only, no plugin, no framing.
+func PageCSP(html string) string {
+	scripts := []string{"'self'"}
+	for _, match := range inlineScript.FindAllStringSubmatch(html, -1) {
+		attributes, body := match[1], match[2]
+		if srcAttribute.MatchString(attributes) || dataScript.MatchString(attributes) || body == "" {
+			continue
+		}
+		sum := sha256.Sum256([]byte(body))
+		scripts = append(scripts, "'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"'")
+	}
+
+	return strings.Join([]string{
+		"default-src 'self'",
+		"script-src " + strings.Join(scripts, " "),
+		"style-src 'self' 'unsafe-inline'",
+		"img-src 'self' data: blob:",
+		"font-src 'self' data:",
+		"connect-src 'self'",
+		"worker-src 'self' blob:",
+		"object-src 'none'",
+		"frame-ancestors 'none'",
+		"base-uri 'self'",
+		"form-action 'self'",
+	}, "; ")
 }
 
 // noStore keeps credentials and personal data out of shared and browser
@@ -132,7 +197,7 @@ func (a *App) Limiter(name string) fiber.Handler {
 		window = time.Minute
 	}
 
-	return limiter.New(limiter.Config{
+	return a.RateLimiter(limiter.Config{
 		Max:        max,
 		Expiration: window,
 		KeyGenerator: func(c fiber.Ctx) string {

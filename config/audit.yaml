@@ -1,0 +1,15 @@
+# The audit trail (internal/audit, table audit_logs).
+#
+# ${VAR:-fallback} is expanded from the environment before the file is parsed.
+
+# Tables whose every create, update and delete is recorded, with the actor
+# (the signed-in account) and the columns that changed. Secret columns
+# (password, *token*, *secret*, *_hash, *_key) are recorded as
+# {"redacted": true}, never their value.
+tables:
+  - users
+
+# Entries older than this many days are deleted by the daily
+# prune-audit-logs task. The trail holds account ids and client addresses:
+# keep it no longer than your security policy needs. 0 keeps everything.
+retention_days: ${AUDIT_RETENTION_DAYS:-365}

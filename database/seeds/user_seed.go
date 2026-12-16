@@ -26,9 +26,13 @@ func seedUsers(db *gorm.DB) error {
 		return err
 	}
 
+	// The address is unique among live rows only (a partial index): the
+	// conflict target names the same predicate, or the engine finds no index
+	// to match it against.
 	if err := db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "email"}},
-		DoNothing: true,
+		Columns:     []clause.Column{{Name: "email"}},
+		TargetWhere: clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "deleted_at IS NULL"}}},
+		DoNothing:   true,
 	}).Create(&admin).Error; err != nil {
 		return err
 	}

@@ -18,7 +18,7 @@ import (
 
 var dbkCovLog = zerolog.New(io.Discard)
 
-var dbkCovErrSabotage = errors.New("dbkcov: instruction sabotee")
+var errDbkCovSabotage = errors.New("dbkcov: instruction sabotee")
 
 var dbkCovSeederFails bool
 
@@ -58,7 +58,7 @@ func dbkCovBreakExec(t *testing.T, db *gorm.DB, needle string) {
 
 	err := db.Callback().Raw().Before("gorm:raw").Register("dbkcov:break", func(tx *gorm.DB) {
 		if strings.Contains(tx.Statement.SQL.String(), needle) {
-			tx.AddError(dbkCovErrSabotage)
+			_ = tx.AddError(errDbkCovSabotage)
 		}
 	})
 	if err != nil {
@@ -309,8 +309,8 @@ func TestDbkCovDropAllTablesReportsAFailedForeignKeySuspension(t *testing.T) {
 	}
 	dbkCovBreakExec(t, db, "PRAGMA foreign_keys = OFF")
 
-	if err := database.DropAllTables(db); !errors.Is(err, dbkCovErrSabotage) {
-		t.Fatalf("DropAllTables = %v, attendu %v", err, dbkCovErrSabotage)
+	if err := database.DropAllTables(db); !errors.Is(err, errDbkCovSabotage) {
+		t.Fatalf("DropAllTables = %v, attendu %v", err, errDbkCovSabotage)
 	}
 }
 
@@ -323,8 +323,8 @@ func TestDbkCovDropAllTablesReportsAFailedDrop(t *testing.T) {
 	dbkCovBreakExec(t, db, "DROP TABLE")
 
 	err := database.DropAllTables(db)
-	if !errors.Is(err, dbkCovErrSabotage) {
-		t.Fatalf("DropAllTables = %v, attendu %v", err, dbkCovErrSabotage)
+	if !errors.Is(err, errDbkCovSabotage) {
+		t.Fatalf("DropAllTables = %v, attendu %v", err, errDbkCovSabotage)
 	}
 	if !strings.Contains(err.Error(), "dbk_cov_rows") {
 		t.Errorf("l'erreur ne nomme pas la table: %v", err)
@@ -348,7 +348,7 @@ func TestDbkCovSeedersAreOrderedReplacedAndRun(t *testing.T) {
 		Fn: func(*gorm.DB) error {
 			runs["premier"]++
 			if dbkCovSeederFails {
-				return dbkCovErrSabotage
+				return errDbkCovSabotage
 			}
 			return nil
 		},
@@ -375,10 +375,10 @@ func TestDbkCovSeedersAreOrderedReplacedAndRun(t *testing.T) {
 	dbkCovSeederFails = true
 	t.Cleanup(func() { dbkCovSeederFails = false })
 
-	if err := database.Seed(db); !errors.Is(err, dbkCovErrSabotage) {
-		t.Fatalf("Seed complet = %v, attendu %v", err, dbkCovErrSabotage)
+	if err := database.Seed(db); !errors.Is(err, errDbkCovSabotage) {
+		t.Fatalf("Seed complet = %v, attendu %v", err, errDbkCovSabotage)
 	}
-	if err := database.Seed(db, "dbkCovPremier"); !errors.Is(err, dbkCovErrSabotage) {
-		t.Fatalf("Seed nomme = %v, attendu %v", err, dbkCovErrSabotage)
+	if err := database.Seed(db, "dbkCovPremier"); !errors.Is(err, errDbkCovSabotage) {
+		t.Fatalf("Seed nomme = %v, attendu %v", err, errDbkCovSabotage)
 	}
 }

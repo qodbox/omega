@@ -219,3 +219,31 @@ func TestSelfRegisteringStubsUseInit(t *testing.T) {
 		}
 	}
 }
+
+// TestNoForceShorthandOnAnyGenerator keeps -f free for --factory everywhere:
+// overwriting a file is only ever asked for with the long --force.
+func TestNoForceShorthandOnAnyGenerator(t *testing.T) {
+	all := append(makeCommands(), migrationCommands()...)
+	all = append(all, webCommands()...)
+	for _, cmd := range all {
+		if f := cmd.Flags().Lookup("force"); f != nil && f.Shorthand != "" {
+			t.Errorf("%s: --force a le raccourci -%s", cmd.Use, f.Shorthand)
+		}
+	}
+}
+
+// TestRenderFillsEveryPlaceholderAndRefusesUnknownOnes keeps the stub
+// renderer strict: every name is substituted, a typo fails loudly.
+func TestRenderFillsEveryPlaceholderAndRefusesUnknownOnes(t *testing.T) {
+	n := names{Name: "Post", Var: "post", Snake: "post", Plural: "posts", Title: "Post", Timestamp: "20260101000000", Package: "posts"}
+	out, err := render("t", []byte("{{.Name}} {{.Var}} {{.Snake}} {{.Plural}} {{.Title}} {{.Timestamp}} {{.Package}}"), n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(out); got != "Post post post posts Post 20260101000000 posts" {
+		t.Fatalf("rendu inattendu: %q", got)
+	}
+	if _, err := render("t", []byte("{{.Nmae}}"), n); err == nil {
+		t.Fatal("un placeholder inconnu a ete accepte")
+	}
+}

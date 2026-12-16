@@ -48,11 +48,19 @@ func (c *wsClient) expect(t *testing.T, event string) map[string]any {
 	}
 }
 
+// openGrant lets a test socket hear any channel.
+func openGrant(fiber.Ctx) Grant { return Grant{Allow: func(string) bool { return true }} }
+
 func socketServer(t *testing.T, hub *Hub, handle Handler) *wsClient {
+	t.Helper()
+	return socketServerWith(t, hub, handle, openGrant)
+}
+
+func socketServerWith(t *testing.T, hub *Hub, handle Handler, grant func(fiber.Ctx) Grant) *wsClient {
 	t.Helper()
 
 	app := fiber.New(fiber.Config{})
-	app.Get("/ws", Upgrade(), hub.Socket(handle))
+	app.Get("/ws", Upgrade(), Permit(grant), hub.Socket(handle))
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

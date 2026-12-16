@@ -15,7 +15,6 @@ type covScript struct {
 	from             string
 	rcpt             string
 	data             string
-	body             string
 }
 
 func covServer(t *testing.T, script covScript) (string, int, func() string) {
@@ -234,7 +233,7 @@ func TestSmtpSendsHtmlAloneWhenThereIsNoText(t *testing.T) {
 }
 
 func TestMimeBoundaryDiffersEachTime(t *testing.T) {
-	if mimeBoundary() == mimeBoundary() {
+	if first, second := mimeBoundary(), mimeBoundary(); first == second {
 		t.Error("deux messages ne doivent pas partager la meme frontiere")
 	}
 }

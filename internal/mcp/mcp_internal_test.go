@@ -95,7 +95,7 @@ func TestToolFailureIsReportedAsContentNotTransportError(t *testing.T) {
 
 func TestReadStaysInsideTheProject(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "dedans.txt"), []byte("visible"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "dedans.txt"), []byte("visible"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -115,7 +115,7 @@ func TestReadStaysInsideTheProject(t *testing.T) {
 // "./" et refusait tout fichier du projet.
 func TestReadAcceptsARelativeRoot(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "dedans.txt"), []byte("visible"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "dedans.txt"), []byte("visible"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -145,13 +145,13 @@ func TestReadDoesNotFollowASymlinkOutOfTheProject(t *testing.T) {
 	root := filepath.Join(base, "projet")
 	outside := filepath.Join(base, "dehors")
 
-	if err := os.MkdirAll(root, 0o755); err != nil {
+	if err := os.MkdirAll(root, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(outside, 0o755); err != nil {
+	if err := os.MkdirAll(outside, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("interdit"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("interdit"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(outside, filepath.Join(root, "lien")); err != nil {
@@ -172,7 +172,7 @@ func TestOverviewAndSearchProduceContent(t *testing.T) {
 	}
 
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\n// aiguille\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\n// aiguille\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

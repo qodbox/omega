@@ -20,12 +20,15 @@ func RegisterAPI(app *omega.App) error {
 	registry.SetLimits(apiLimits(app))
 
 	// A member reaches their own account only (Owner on id); users.any — held
-	// by admins through the wildcard — lifts the scope. The role and the
-	// verification date are written by admins alone.
+	// by admins through the wildcard — lifts the scope. Admins alone write the
+	// role, the verification date and the email: an address changed here
+	// would keep the old address's verification and become the key a social
+	// sign-in links to. The currency goes through PUT /api/settings/currency,
+	// which refuses one that is not on offer.
 	api.RegisterWith[models.User](registry, "users", "user",
 		api.Hidden("password", "token_version"),
 		api.Owner("id"),
-		api.Guarded("role", "email_verified_at"),
+		api.Guarded("role", "email_verified_at", "email", "currency"),
 	)
 
 	discovery, err := api.ResolveDiscovery(app.Cfg.Env(),
@@ -66,8 +69,11 @@ func RegisterAPI(app *omega.App) error {
 			return c.JSON(app.Metrics.Snapshot())
 		}).Name("api.stats")
 	}
-	group.Get("/events", guard.Required(), app.Broadcast.Stream(0)).Name("api.events")
-	group.Get("/ws", checkOrigin(app.Origins()), guard.Required(), broadcast.Upgrade(),
+	// Both hear the caller's own channel by default and any other channel the
+	// broadcast.listen policy allows, asked again while they stay open.
+	grant := broadcast.Permit(channelGrant(app, guard))
+	group.Get("/events", guard.Required(), grant, app.Broadcast.Stream(0)).Name("api.events")
+	group.Get("/ws", checkOrigin(app.Origins()), guard.Required(), broadcast.Upgrade(), grant,
 		app.Broadcast.Socket(nil)).Name("api.ws")
 
 	group.Get("/health", health(app)).Name("api.health")

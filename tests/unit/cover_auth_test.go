@@ -3,6 +3,7 @@ package unit
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -20,7 +21,7 @@ import (
 
 const aqsCovSecret = "aqs-cover-secret-long-enough-to-sign-tokens"
 
-var aqsCovBoom = errors.New("aqs: panne du store")
+var errAqsCovBoom = errors.New("aqs: panne du store")
 
 type aqsCovStore struct {
 	live       map[string]string
@@ -34,7 +35,7 @@ func aqsCovNewStore() *aqsCovStore { return &aqsCovStore{live: map[string]string
 
 func (s *aqsCovStore) Save(id, subject string, _ time.Time) error {
 	if s.failSave {
-		return aqsCovBoom
+		return errAqsCovBoom
 	}
 	s.live[id] = subject
 	return nil
@@ -42,7 +43,7 @@ func (s *aqsCovStore) Save(id, subject string, _ time.Time) error {
 
 func (s *aqsCovStore) Exists(id string) (bool, error) {
 	if s.failExists {
-		return false, aqsCovBoom
+		return false, errAqsCovBoom
 	}
 	_, ok := s.live[id]
 	return ok, nil
@@ -50,7 +51,7 @@ func (s *aqsCovStore) Exists(id string) (bool, error) {
 
 func (s *aqsCovStore) Revoke(id string) error {
 	if s.failRevoke {
-		return aqsCovBoom
+		return errAqsCovBoom
 	}
 	delete(s.live, id)
 	return nil
@@ -58,7 +59,7 @@ func (s *aqsCovStore) Revoke(id string) error {
 
 func (s *aqsCovStore) RevokeSubject(subject string) error {
 	if s.failAll {
-		return aqsCovBoom
+		return errAqsCovBoom
 	}
 	for id, held := range s.live {
 		if held == subject {
@@ -79,7 +80,14 @@ func aqsCovGuard(store auth.Store) *auth.Guard {
 	})
 }
 
-func aqsCovCall(t *testing.T, app *fiber.App, path, header string) *http.Response {
+// aqsCovAnswer is what a test reads of a response: its status and its body,
+// read in full and closed by aqsCovCall.
+type aqsCovAnswer struct {
+	StatusCode int
+	Body       string
+}
+
+func aqsCovCall(t *testing.T, app *fiber.App, path, header string) aqsCovAnswer {
 	t.Helper()
 	request := httptest.NewRequest(http.MethodGet, path, nil)
 	if header != "" {
@@ -89,20 +97,25 @@ func aqsCovCall(t *testing.T, app *fiber.App, path, header string) *http.Respons
 	if err != nil {
 		t.Fatalf("appel %s: %v", path, err)
 	}
-	return answer
+	defer func() { _ = answer.Body.Close() }()
+	raw, err := io.ReadAll(answer.Body)
+	if err != nil {
+		t.Fatalf("lecture %s: %v", path, err)
+	}
+	return aqsCovAnswer{StatusCode: answer.StatusCode, Body: string(raw)}
 }
 
 func TestAqsCovIssueSurfacesTheStoreFailure(t *testing.T) {
 	store := aqsCovNewStore()
 	store.failSave = true
 
-	if _, err := aqsCovGuard(store).Issue("7", "user"); !errors.Is(err, aqsCovBoom) {
+	if _, err := aqsCovGuard(store).Issue("7", "user"); !errors.Is(err, errAqsCovBoom) {
 		t.Fatalf("Issue = %v, want la panne du store", err)
 	}
 }
 
 func TestAqsCovRotateRejectsAnUnreadableToken(t *testing.T) {
-	if _, err := aqsCovGuard(aqsCovNewStore()).Rotate("pas-un-jeton", "user"); err != auth.ErrMalformed {
+	if _, err := aqsCovGuard(aqsCovNewStore()).Rotate("pas-un-jeton", "user"); !errors.Is(err, auth.ErrMalformed) {
 		t.Fatalf("Rotate = %v, want ErrMalformed", err)
 	}
 }
@@ -117,7 +130,7 @@ func TestAqsCovRotateSurfacesTheLookupFailure(t *testing.T) {
 	}
 
 	store.failExists = true
-	if _, err := guard.Rotate(tokens.RefreshToken, "user"); !errors.Is(err, aqsCovBoom) {
+	if _, err := guard.Rotate(tokens.RefreshToken, "user"); !errors.Is(err, errAqsCovBoom) {
 		t.Fatalf("Rotate = %v, want la panne du store", err)
 	}
 }
@@ -134,7 +147,7 @@ func TestAqsCovRotateRefusesAJetonDejaRevoque(t *testing.T) {
 		t.Fatalf("Revoke: %v", err)
 	}
 
-	if _, err := guard.Rotate(tokens.RefreshToken, "user"); err != auth.ErrSignature {
+	if _, err := guard.Rotate(tokens.RefreshToken, "user"); !errors.Is(err, auth.ErrSignature) {
 		t.Fatalf("Rotate = %v, want ErrSignature", err)
 	}
 }
@@ -149,13 +162,13 @@ func TestAqsCovRotateSurfacesTheRevokeFailure(t *testing.T) {
 	}
 
 	store.failRevoke = true
-	if _, err := guard.Rotate(tokens.RefreshToken, "user"); !errors.Is(err, aqsCovBoom) {
+	if _, err := guard.Rotate(tokens.RefreshToken, "user"); !errors.Is(err, errAqsCovBoom) {
 		t.Fatalf("Rotate = %v, want la panne du store", err)
 	}
 }
 
 func TestAqsCovRevokeRejectsAnUnreadableToken(t *testing.T) {
-	if err := aqsCovGuard(aqsCovNewStore()).Revoke("pas-un-jeton"); err != auth.ErrMalformed {
+	if err := aqsCovGuard(aqsCovNewStore()).Revoke("pas-un-jeton"); !errors.Is(err, auth.ErrMalformed) {
 		t.Fatalf("Revoke = %v, want ErrMalformed", err)
 	}
 }
@@ -183,7 +196,7 @@ func TestAqsCovRevokeAllSurfacesTheStoreFailure(t *testing.T) {
 	store := aqsCovNewStore()
 	store.failAll = true
 
-	if err := aqsCovGuard(store).RevokeAll("7"); !errors.Is(err, aqsCovBoom) {
+	if err := aqsCovGuard(store).RevokeAll("7"); !errors.Is(err, errAqsCovBoom) {
 		t.Fatalf("RevokeAll = %v, want la panne du store", err)
 	}
 }
@@ -275,7 +288,7 @@ func TestAqsCovUserWalksEveryLoaderOutcome(t *testing.T) {
 		{name: "cache", claims: false, cached: true, want: "cache"},
 		{name: "sans claims", claims: false, want: ""},
 		{name: "sans loader", claims: true, want: ""},
-		{name: "loader en erreur", claims: true, loader: func(string) (any, error) { return nil, aqsCovBoom }, want: ""},
+		{name: "loader en erreur", claims: true, loader: func(string) (any, error) { return nil, errAqsCovBoom }, want: ""},
 		{name: "loader vide", claims: true, loader: func(string) (any, error) { return nil, nil }, want: ""},
 		{name: "loader complet", claims: true, loader: func(string) (any, error) { return loaded, nil }, want: "charge"},
 	}
@@ -302,10 +315,7 @@ func TestAqsCovUserWalksEveryLoaderOutcome(t *testing.T) {
 				return c.SendString("charge")
 			})
 
-			answer := aqsCovCall(t, app, "/moi", "")
-			body := make([]byte, 32)
-			read, _ := answer.Body.Read(body)
-			if got := string(body[:read]); got != tc.want {
+			if got := aqsCovCall(t, app, "/moi", "").Body; got != tc.want {
 				t.Fatalf("User = %q, want %q", got, tc.want)
 			}
 		})
@@ -357,11 +367,9 @@ func TestAqsCovFingerprintHandlesEveryHeaderShape(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			answer := aqsCovCall(t, app, "/empreinte", tc.header)
-			body := make([]byte, 64)
-			read, _ := answer.Body.Read(body)
-			if read != tc.want {
-				t.Fatalf("Fingerprint = %q (%d octets), want %d", string(body[:read]), read, tc.want)
+			body := aqsCovCall(t, app, "/empreinte", tc.header).Body
+			if len(body) != tc.want {
+				t.Fatalf("Fingerprint = %q (%d octets), want %d", body, len(body), tc.want)
 			}
 		})
 	}
@@ -371,10 +379,7 @@ func TestAqsCovBearerStripsAtMostTwoPrefixes(t *testing.T) {
 	app := fiber.New()
 	app.Get("/empreinte", func(c fiber.Ctx) error { return c.SendString(auth.Fingerprint(c)) })
 
-	answer := aqsCovCall(t, app, "/empreinte", "Bearer Bearer aaa.bbb.0123456789abcdef0")
-	body := make([]byte, 64)
-	read, _ := answer.Body.Read(body)
-	if got := string(body[:read]); got != "0123456789abcdef" {
+	if got := aqsCovCall(t, app, "/empreinte", "Bearer Bearer aaa.bbb.0123456789abcdef0").Body; got != "0123456789abcdef" {
 		t.Fatalf("un double prefixe Bearer donne %q, want 0123456789abcdef", got)
 	}
 }

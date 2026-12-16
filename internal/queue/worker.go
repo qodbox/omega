@@ -93,6 +93,7 @@ func (q *Queue) Work(ctx context.Context, opts WorkerOptions) error {
 
 	var running sync.WaitGroup
 	slots := make(chan struct{}, opts.Concurrency)
+	failures := 0
 
 	for ctx.Err() == nil {
 		select {
@@ -102,11 +103,18 @@ func (q *Queue) Work(ctx context.Context, opts WorkerOptions) error {
 		}
 
 		entry, err := q.claim(ctx, opts)
-		if err != nil || entry == nil {
+		if err != nil {
 			<-slots
-			if err != nil {
-				opts.Log.Error().Err(err).Msg("queue: claiming a job")
-			}
+			failures++
+			wait := claimBackoff(opts.Poll, failures)
+			opts.Log.Error().Err(err).Int("consecutive_failures", failures).Dur("retry_in", wait).
+				Msg("queue: claiming a job")
+			sleep(ctx, wait)
+			continue
+		}
+		failures = 0
+		if entry == nil {
+			<-slots
 			sleep(ctx, opts.Poll)
 			continue
 		}
@@ -124,6 +132,21 @@ func (q *Queue) Work(ctx context.Context, opts WorkerOptions) error {
 
 	<-reclaimed
 	return q.drain(&running, cancelJobs, opts)
+}
+
+// maxClaimBackoff caps the wait between claims while the database fails.
+const maxClaimBackoff = 30 * time.Second
+
+// claimBackoff is the wait after the n-th claim failure in a row: the poll
+// interval doubled each time, capped. A database that is down is then asked
+// (and logged about) a few times a minute, not once per poll interval by every
+// worker; the first claim that works brings the poll interval back.
+func claimBackoff(poll time.Duration, failures int) time.Duration {
+	wait := poll
+	for i := 1; i < failures && wait < maxClaimBackoff; i++ {
+		wait *= 2
+	}
+	return min(wait, maxClaimBackoff)
 }
 
 func (q *Queue) claim(ctx context.Context, opts WorkerOptions) (*Entry, error) {

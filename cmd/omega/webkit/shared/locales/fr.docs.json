@@ -232,7 +232,7 @@
         "heading": "Les routes",
         "c0": "Route",
         "c1": "Ce qu'elle fait",
-        "r0c1": "créer un compte, renvoie un couple de jetons",
+        "r0c1": "créer un compte : 202 quelle que soit l'adresse, sans session, se connecter ensuite",
         "r1c1": "échanger des identifiants contre un couple",
         "r2c1": "dépenser un refresh token, en obtenir un neuf",
         "r3c1": "retirer le refresh token",

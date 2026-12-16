@@ -1,0 +1,2084 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "description": "Generated at runtime from the registered models.",
+    "title": "Omega API",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "/api"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/auth/csrf": {
+      "get": {
+        "description": "Sets the readable omega_csrf cookie (keeping a valid one), so a cookie-mode client can echo it in X-CSRF-Token. Call it once at boot; no sign-in needed.",
+        "operationId": "auth.csrf",
+        "responses": {
+          "204": {
+            "description": "The omega_csrf cookie is set"
+          }
+        },
+        "security": [],
+        "summary": "Get a CSRF token",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "description": "Exchanges an email and a password for a token pair. An unknown email and a wrong password get the same answer. In cookie mode (the default for browsers) the answer sets omega_access (HttpOnly, Path=/), omega_refresh (HttpOnly, SameSite=Strict, Path=/api/auth) and the readable omega_csrf cookie, and the body carries no token. Cookie mode needs a request another site could not forge: a JSON body, or the X-CSRF-Token header; a form post or a request the browser marks cross-site gets the bearer body and no cookie.",
+        "operationId": "auth.login",
+        "parameters": [
+          {
+            "description": "Send `bearer` to receive the tokens in the body instead of cookies (API clients).",
+            "in": "header",
+            "name": "X-Omega-Auth",
+            "schema": {
+              "enum": [
+                "bearer"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "email": {
+                    "format": "email",
+                    "maxLength": 255,
+                    "type": "string"
+                  },
+                  "password": {
+                    "format": "password",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "email",
+                  "password"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/user",
+                      "description": "Bearer mode: the user"
+                    },
+                    "expires_in": {
+                      "description": "Cookie mode only: access token lifetime, in seconds",
+                      "type": "integer"
+                    },
+                    "token_type": {
+                      "description": "Cookie mode only: the tokens are in the omega_access and omega_refresh cookies",
+                      "enum": [
+                        "Cookie"
+                      ],
+                      "type": "string"
+                    },
+                    "tokens": {
+                      "description": "Bearer mode only",
+                      "properties": {
+                        "access_token": {
+                          "type": "string"
+                        },
+                        "expires_in": {
+                          "description": "Access token lifetime, in seconds",
+                          "type": "integer"
+                        },
+                        "refresh_token": {
+                          "type": "string"
+                        },
+                        "token_type": {
+                          "examples": [
+                            "Bearer"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "user": {
+                      "$ref": "#/components/schemas/user",
+                      "description": "Cookie mode: the user"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The user and their tokens"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Invalid credentials"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Validation failed"
+          }
+        },
+        "security": [],
+        "summary": "Sign in",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "description": "Retires the refresh token and every token rotated from the same sign-in. Cookie mode reads it from the omega_refresh cookie (send no body, and the X-CSRF-Token header) and expires the three cookies. The access tokens of that sign-in are refused from the next request on; /auth/logout-all ends every sign-in.",
+        "operationId": "auth.logout",
+        "parameters": [
+          {
+            "description": "Cookie mode: the value of the omega_csrf cookie. Required on POST, PUT, PATCH and DELETE when the request authenticates with cookies; ignored with a bearer token.",
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "refresh_token": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Signed out"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Cookie mode: CSRF token missing or invalid."
+          }
+        },
+        "security": [],
+        "summary": "Sign out",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/auth/logout-all": {
+      "post": {
+        "description": "Revokes every refresh token of the account and bumps its token version, so every access token already handed out is refused from the next request on.",
+        "operationId": "auth.logout_all",
+        "parameters": [
+          {
+            "description": "Cookie mode: the value of the omega_csrf cookie. Required on POST, PUT, PATCH and DELETE when the request authenticates with cookies; ignored with a bearer token.",
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Signed out on every device"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Cookie mode: CSRF token missing or invalid."
+          }
+        },
+        "summary": "Sign out everywhere",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/auth/me": {
+      "get": {
+        "description": "Authenticates with the bearer token or, in cookie mode, the omega_access cookie. A browser client reads its signed-in state from here.",
+        "operationId": "auth.me",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/user"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The caller"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authentication required"
+          }
+        },
+        "summary": "The current user",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/auth/password": {
+      "post": {
+        "description": "Signs every other session out (refresh tokens revoked, access tokens refused) and answers with a fresh pair, so the caller stays signed in on this device only. A cookie-authenticated call gets fresh cookies and the cookie-mode body.",
+        "operationId": "auth.password",
+        "parameters": [
+          {
+            "description": "Cookie mode: the value of the omega_csrf cookie. Required on POST, PUT, PATCH and DELETE when the request authenticates with cookies; ignored with a bearer token.",
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "current_password": {
+                    "format": "password",
+                    "type": "string"
+                  },
+                  "new_password": {
+                    "description": "12 characters at least, 72 bytes at most",
+                    "format": "password",
+                    "maxLength": 72,
+                    "minLength": 12,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "current_password",
+                  "new_password"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "tokens": {
+                      "properties": {
+                        "access_token": {
+                          "type": "string"
+                        },
+                        "expires_in": {
+                          "description": "Access token lifetime, in seconds",
+                          "type": "integer"
+                        },
+                        "refresh_token": {
+                          "type": "string"
+                        },
+                        "token_type": {
+                          "examples": [
+                            "Bearer"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A new token pair"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Cookie mode: CSRF token missing or invalid."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Validation failed"
+          }
+        },
+        "summary": "Change the password",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/auth/providers": {
+      "get": {
+        "description": "Names usable in /auth/{provider}. Enabled here: none.",
+        "operationId": "auth.providers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The provider names"
+          }
+        },
+        "security": [],
+        "summary": "The enabled OAuth providers",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/auth/refresh": {
+      "post": {
+        "description": "Spends a refresh token and answers with a new pair. A refresh token is single-use: replaying one that has already been spent is refused, and revokes every session of the same sign-in. Cookie mode reads the token from the omega_refresh cookie (send no body, and the X-CSRF-Token header), answers the cookie-mode session body and sets fresh cookies, never tokens in the body, whatever X-Omega-Auth says; a bearer client sends refresh_token in the body and gets `tokens` back. A sign-in lives at most auth.max_session, rotations included.",
+        "operationId": "auth.refresh",
+        "parameters": [
+          {
+            "description": "Cookie mode: the value of the omega_csrf cookie. Required on POST, PUT, PATCH and DELETE when the request authenticates with cookies; ignored with a bearer token.",
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "refresh_token": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "expires_in": {
+                      "description": "Cookie mode only",
+                      "type": "integer"
+                    },
+                    "token_type": {
+                      "description": "Cookie mode only",
+                      "enum": [
+                        "Cookie"
+                      ],
+                      "type": "string"
+                    },
+                    "tokens": {
+                      "description": "Bearer mode only",
+                      "properties": {
+                        "access_token": {
+                          "type": "string"
+                        },
+                        "expires_in": {
+                          "description": "Access token lifetime, in seconds",
+                          "type": "integer"
+                        },
+                        "refresh_token": {
+                          "type": "string"
+                        },
+                        "token_type": {
+                          "examples": [
+                            "Bearer"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "user": {
+                      "$ref": "#/components/schemas/user",
+                      "description": "Cookie mode only"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A new token pair (bearer) or the session (cookie)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Invalid refresh token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Cookie mode: CSRF token missing or invalid."
+          }
+        },
+        "security": [],
+        "summary": "Rotate the tokens",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/auth/register": {
+      "post": {
+        "description": "Creates the account if the address has none, then answers 202 with the same message whether the address was free or already taken: registration does not tell whether an address has an account. A taken address is left untouched. No session is opened (no token, no cookie): sign in with /auth/login afterwards. An invalid payload still gets 422.",
+        "operationId": "auth.register",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "email": {
+                    "format": "email",
+                    "maxLength": 255,
+                    "type": "string"
+                  },
+                  "name": {
+                    "maxLength": 120,
+                    "type": "string"
+                  },
+                  "password": {
+                    "description": "12 characters at least, 72 bytes at most",
+                    "format": "password",
+                    "maxLength": 72,
+                    "minLength": 12,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "email",
+                  "password"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "message": {
+                      "examples": [
+                        "If this address can be used, the account is ready. Sign in to continue."
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Registration received, whatever the address"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Validation failed"
+          }
+        },
+        "security": [],
+        "summary": "Create an account",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/auth/{provider}": {
+      "get": {
+        "description": "Redirects to the provider's consent screen. Open it in a browser: it answers a 302, not JSON.",
+        "operationId": "auth.provider.redirect",
+        "responses": {
+          "302": {
+            "description": "Redirect to the provider"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "This provider is not enabled"
+          }
+        },
+        "security": [],
+        "summary": "Start an OAuth sign-in",
+        "tags": [
+          "auth"
+        ]
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "provider",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "/auth/{provider}/callback": {
+      "get": {
+        "description": "Where the provider sends the caller back. Answers what a local sign-in answers: the token pair in bearer mode, the session cookies in cookie mode.",
+        "operationId": "auth.provider.callback",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/user",
+                      "description": "Bearer mode: the user"
+                    },
+                    "expires_in": {
+                      "description": "Cookie mode only: access token lifetime, in seconds",
+                      "type": "integer"
+                    },
+                    "token_type": {
+                      "description": "Cookie mode only: the tokens are in the omega_access and omega_refresh cookies",
+                      "enum": [
+                        "Cookie"
+                      ],
+                      "type": "string"
+                    },
+                    "tokens": {
+                      "description": "Bearer mode only",
+                      "properties": {
+                        "access_token": {
+                          "type": "string"
+                        },
+                        "expires_in": {
+                          "description": "Access token lifetime, in seconds",
+                          "type": "integer"
+                        },
+                        "refresh_token": {
+                          "type": "string"
+                        },
+                        "token_type": {
+                          "examples": [
+                            "Bearer"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "user": {
+                      "$ref": "#/components/schemas/user",
+                      "description": "Cookie mode: the user"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The user and their tokens"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The provider refused the sign-in"
+          }
+        },
+        "security": [],
+        "summary": "Finish an OAuth sign-in",
+        "tags": [
+          "auth"
+        ]
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "provider",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "/billing/cancel": {
+      "post": {
+        "description": "Stops at the end of the period already paid for, or straight away with immediately.",
+        "operationId": "billing.cancel",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "immediately": {
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "properties": {
+                        "active": {
+                          "type": "boolean"
+                        },
+                        "cancel_at_period_end": {
+                          "type": "boolean"
+                        },
+                        "current_period_end": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "ended_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "plan": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The subscription as it now stands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "No subscription to change"
+          }
+        },
+        "summary": "Cancel the subscription",
+        "tags": [
+          "billing"
+        ]
+      }
+    },
+    "/billing/checkout": {
+      "post": {
+        "description": "Answers with the URL of a hosted Stripe page. A plan is named, never priced: the price ids stay on the server. Subscribing is not effective until the webhook that follows the payment says so.",
+        "operationId": "billing.checkout",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "plan": {
+                    "enum": [
+                      "pro",
+                      "team"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "plan"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "properties": {
+                        "url": {
+                          "format": "uri",
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The page to send the caller to"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Unknown plan"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Billing is not configured"
+          }
+        },
+        "summary": "Open a checkout",
+        "tags": [
+          "billing"
+        ]
+      }
+    },
+    "/billing/plans": {
+      "get": {
+        "description": "Each plan priced in the caller's own currency. A plan Stripe prices in that currency is quoted exactly and `charged` is true; one it does not is converted at the day's rate, `charged` is false, and `settles` names the currency the card is really billed in.",
+        "operationId": "billing.plans",
+        "parameters": [
+          {
+            "description": "Read the prices in this currency. A signed-in caller's own choice is used otherwise.",
+            "in": "query",
+            "name": "currency",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "properties": {
+                          "amount": {
+                            "type": "integer"
+                          },
+                          "charged": {
+                            "type": "boolean"
+                          },
+                          "currency": {
+                            "type": "string"
+                          },
+                          "interval": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "settles": {
+                            "type": "string"
+                          },
+                          "trial_days": {
+                            "type": "integer"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The plans on sale"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Billing is not configured"
+          }
+        },
+        "security": [],
+        "summary": "What is on sale",
+        "tags": [
+          "billing"
+        ]
+      }
+    },
+    "/billing/portal": {
+      "post": {
+        "description": "Answers with the URL of Stripe's portal, where the caller changes their card, reads their invoices or cancels.",
+        "operationId": "billing.portal",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "properties": {
+                        "url": {
+                          "format": "uri",
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The page to send the caller to"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Nothing has ever been billed to this account"
+          }
+        },
+        "summary": "Open the billing portal",
+        "tags": [
+          "billing"
+        ]
+      }
+    },
+    "/billing/resume": {
+      "post": {
+        "description": "Only while the cancellation has not taken effect yet.",
+        "operationId": "billing.resume",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "properties": {
+                        "active": {
+                          "type": "boolean"
+                        },
+                        "cancel_at_period_end": {
+                          "type": "boolean"
+                        },
+                        "current_period_end": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "ended_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "plan": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The subscription as it now stands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "No subscription to change"
+          }
+        },
+        "summary": "Undo a cancellation",
+        "tags": [
+          "billing"
+        ]
+      }
+    },
+    "/billing/subscription": {
+      "get": {
+        "description": "Answers with the subscription, or null when the caller has never subscribed.",
+        "operationId": "billing.subscription",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "properties": {
+                        "active": {
+                          "type": "boolean"
+                        },
+                        "cancel_at_period_end": {
+                          "type": "boolean"
+                        },
+                        "current_period_end": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "ended_at": {
+                          "format": "date-time",
+                          "type": "string"
+                        },
+                        "plan": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The subscription"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authentication required"
+          }
+        },
+        "summary": "The caller's subscription",
+        "tags": [
+          "billing"
+        ]
+      }
+    },
+    "/billing/webhook": {
+      "post": {
+        "description": "Public, and authenticated by the Stripe-Signature header over the raw body. An event is applied once: replays are acknowledged and dropped.",
+        "operationId": "billing.webhook",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "received": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Acknowledged"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Invalid signature"
+          }
+        },
+        "security": [],
+        "summary": "Where Stripe reports",
+        "tags": [
+          "billing"
+        ]
+      }
+    },
+    "/currencies": {
+      "get": {
+        "description": "The currency amounts are stored in, what may be chosen, and the day's rates from a central bank. One place queries the provider and serves the same table to everyone; a client converts for display and never fetches a rate of its own.",
+        "operationId": "currencies.index",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "properties": {
+                        "base": {
+                          "type": "string"
+                        },
+                        "currencies": {
+                          "items": {
+                            "properties": {
+                              "code": {
+                                "type": "string"
+                              },
+                              "decimals": {
+                                "type": "integer"
+                              },
+                              "name": {
+                                "type": "string"
+                              },
+                              "symbol": {
+                                "type": "string"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "rates": {
+                          "additionalProperties": {
+                            "type": "number"
+                          },
+                          "type": "object"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The catalogue and the rates"
+          }
+        },
+        "security": [],
+        "summary": "The currencies on offer",
+        "tags": [
+          "currency"
+        ]
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "database": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "version": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The service is up"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "database": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The database is unreachable"
+          }
+        },
+        "security": [],
+        "summary": "Liveness and database probe",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/settings/currency": {
+      "put": {
+        "description": "A display preference: it changes what the caller is shown, never what is stored, and never what a card is charged. A currency that is not on offer is refused rather than stored, since it would convert nothing.",
+        "operationId": "settings.currency",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "currency": {
+                    "maxLength": 3,
+                    "minLength": 3,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "currency"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "properties": {
+                        "base": {
+                          "type": "string"
+                        },
+                        "currency": {
+                          "type": "string"
+                        },
+                        "rate": {
+                          "type": "number"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The preference as it now stands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "This currency is not one of those on offer"
+          }
+        },
+        "summary": "Choose the currency to read in",
+        "tags": [
+          "currency"
+        ]
+      }
+    },
+    "/users": {
+      "get": {
+        "description": "Filter on any visible column: `?name=Ada`. Operators are suffixes — `__contains`, `__starts`, `__ends` (literal text), `__like` (% and _ are wildcards, \\ escapes them), `__gt`, `__gte`, `__lt`, `__lte`, `__ne`, `__in` (comma separated, at most 100 values). At most 10 filters per request. `?count=false` skips the total.",
+        "operationId": "users.index",
+        "parameters": [
+          {
+            "description": "Page number, from 1",
+            "in": "query",
+            "name": "page",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Rows per page, up to 200",
+            "in": "query",
+            "name": "per_page",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Column to sort on, - for descending",
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "false omits meta.total and meta.last_page (no COUNT query)",
+            "in": "query",
+            "name": "count",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Filter on id",
+            "in": "query",
+            "name": "id",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Filter on name",
+            "in": "query",
+            "name": "name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter on email",
+            "in": "query",
+            "name": "email",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter on role",
+            "in": "query",
+            "name": "role",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter on currency",
+            "in": "query",
+            "name": "currency",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter on email_verified_at",
+            "in": "query",
+            "name": "email_verified_at",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter on created_at",
+            "in": "query",
+            "name": "created_at",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter on updated_at",
+            "in": "query",
+            "name": "updated_at",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "$ref": "#/components/schemas/user"
+                      },
+                      "type": "array"
+                    },
+                    "meta": {
+                      "properties": {
+                        "last_page": {
+                          "type": "integer"
+                        },
+                        "page": {
+                          "type": "integer"
+                        },
+                        "per_page": {
+                          "type": "integer"
+                        },
+                        "total": {
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A page of users"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authentication required"
+          }
+        },
+        "summary": "List users",
+        "tags": [
+          "users"
+        ]
+      },
+      "post": {
+        "operationId": "users.store",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/userInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/user"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The created user"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Validation failed"
+          }
+        },
+        "summary": "Create a user",
+        "tags": [
+          "users"
+        ]
+      }
+    },
+    "/users/{id}": {
+      "delete": {
+        "operationId": "users.destroy",
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Not found"
+          }
+        },
+        "summary": "Delete a user",
+        "tags": [
+          "users"
+        ]
+      },
+      "get": {
+        "operationId": "users.show",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/user"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The user"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Not found"
+          }
+        },
+        "summary": "Read a user",
+        "tags": [
+          "users"
+        ]
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "patch": {
+        "operationId": "users.update",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/userInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/user"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The updated user"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Validation failed"
+          }
+        },
+        "summary": "Update a user",
+        "tags": [
+          "users"
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "user": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "readOnly": true,
+            "type": "string"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "email_verified_at": {
+            "format": "date-time",
+            "readOnly": true,
+            "type": "string"
+          },
+          "id": {
+            "readOnly": true,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "readOnly": true,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "userInput": {
+        "properties": {
+          "currency": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "bearerFormat": "JWT",
+        "description": "The access_token returned by /auth/login or /auth/refresh.",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  }
+}

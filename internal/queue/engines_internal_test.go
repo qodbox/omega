@@ -12,8 +12,8 @@ import (
 	"github.com/rs/zerolog"
 	"gorm.io/gorm"
 
-	"omega/app/models"
 	"omega/internal/database"
+	"omega/internal/database/dbtest"
 )
 
 // engine opens a fresh jobs table on one database engine.
@@ -66,7 +66,7 @@ func postgresSchema(t *testing.T) *gorm.DB {
 		schema = schema[len(schema)-60:]
 		schema = "q" + schema
 	}
-	db, drop, err := openPostgresSchema(os.Getenv(database.PostgresTestEnv), schema)
+	db, drop, err := dbtest.OpenPostgresSchema(os.Getenv(database.PostgresTestEnv), schema)
 	if err != nil {
 		t.Fatalf("postgres: %v", err)
 	}
@@ -77,7 +77,7 @@ func postgresSchema(t *testing.T) *gorm.DB {
 
 func mysqlDatabase(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, drop, err := openMySQLDatabase(os.Getenv(database.MySQLTestEnv), fmt.Sprintf("queue_test_%d", time.Now().UnixNano()))
+	db, drop, err := dbtest.OpenMySQLDatabase(os.Getenv(database.MySQLTestEnv), fmt.Sprintf("queue_test_%d", time.Now().UnixNano()))
 	if err != nil {
 		t.Fatalf("mysql: %v", err)
 	}
@@ -88,7 +88,7 @@ func mysqlDatabase(t *testing.T) *gorm.DB {
 
 func migrateJobs(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	if err := db.AutoMigrate(&models.Job{}); err != nil {
+	if err := db.AutoMigrate(&Job{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 }

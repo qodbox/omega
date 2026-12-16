@@ -120,7 +120,7 @@ func TestGenerateWritesFormattedGo(t *testing.T) {
 		t.Fatalf("generate: %v", err)
 	}
 
-	raw, err := os.ReadFile(dest)
+	raw, err := readTestFile(dest)
 	if err != nil {
 		t.Fatalf("lecture: %v", err)
 	}
@@ -251,7 +251,7 @@ func TestPickManagerFollowsTheLockfile(t *testing.T) {
 		}
 
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, candidate.lock), []byte("{}"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, candidate.lock), []byte("{}"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
@@ -271,7 +271,7 @@ func TestPickManagerAcceptsTheLegacyBunLock(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "bun.lockb"), []byte{0}, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "bun.lockb"), []byte{0}, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -377,7 +377,7 @@ func TestUnpackSubstitutesTheRealPort(t *testing.T) {
 			if err != nil || entry.IsDir() {
 				return err
 			}
-			raw, err := os.ReadFile(path)
+			raw, err := readTestFile(path)
 			if err != nil {
 				return err
 			}
@@ -496,10 +496,10 @@ func TestCopyTreeLeavesBehindWhatMustNotTravel(t *testing.T) {
 		filepath.Join("web", "package.json"),
 	} {
 		full := filepath.Join(source, relative)
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+		if err := os.WriteFile(full, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -534,10 +534,10 @@ func TestCopyTreeKeepsWebWhenAsked(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "copie")
 
 	full := filepath.Join(source, "web", "package.json")
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(full, []byte("{}"), 0o644); err != nil {
+	if err := os.WriteFile(full, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -559,7 +559,7 @@ func TestRenameRewritesEveryImportForm(t *testing.T) {
 		"keep.txt": "omega reste ici\n",
 	}
 	for name, content := range files {
-		if err := os.WriteFile(filepath.Join(target, name), []byte(content), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(target, name), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -570,7 +570,7 @@ func TestRenameRewritesEveryImportForm(t *testing.T) {
 
 	got := map[string]string{}
 	for name := range files {
-		raw, err := os.ReadFile(filepath.Join(target, name))
+		raw, err := readTestFile(filepath.Join(target, name))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -598,14 +598,14 @@ func TestRenameIsANoOpForTheDefaultModule(t *testing.T) {
 	target := t.TempDir()
 	path := filepath.Join(target, "go.mod")
 
-	if err := os.WriteFile(path, []byte("module omega\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("module omega\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := rename(target, "omega"); err != nil {
 		t.Fatalf("rename: %v", err)
 	}
 
-	raw, err := os.ReadFile(path)
+	raw, err := readTestFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,14 +618,14 @@ func TestWriteEnvPlantsAFreshSecret(t *testing.T) {
 	target := t.TempDir()
 
 	if err := os.WriteFile(filepath.Join(target, ".env.example"),
-		[]byte("APP_PORT=3000\nAUTH_SECRET=\n"), 0o644); err != nil {
+		[]byte("APP_PORT=3000\nAUTH_SECRET=\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeEnv(target); err != nil {
 		t.Fatalf("writeEnv: %v", err)
 	}
 
-	raw, err := os.ReadFile(filepath.Join(target, ".env"))
+	raw, err := readTestFile(filepath.Join(target, ".env"))
 	if err != nil {
 		t.Fatalf("lecture du .env: %v", err)
 	}
@@ -653,20 +653,20 @@ func TestWriteEnvGivesEachProjectItsOwnSecret(t *testing.T) {
 	read := func() string {
 		target := t.TempDir()
 		if err := os.WriteFile(filepath.Join(target, ".env.example"),
-			[]byte("AUTH_SECRET=\n"), 0o644); err != nil {
+			[]byte("AUTH_SECRET=\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := writeEnv(target); err != nil {
 			t.Fatal(err)
 		}
-		raw, err := os.ReadFile(filepath.Join(target, ".env"))
+		raw, err := readTestFile(filepath.Join(target, ".env"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return string(raw)
 	}
 
-	if read() == read() {
+	if first, second := read(), read(); first == second {
 		t.Error("deux projets partagent le meme AUTH_SECRET")
 	}
 }
@@ -1024,10 +1024,10 @@ func TestScaffoldResourceStopsOnCollision(t *testing.T) {
 	}
 
 	model := filepath.Join(dir, "app", "models", "invoice.go")
-	if err := os.MkdirAll(filepath.Dir(model), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(model), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(model, []byte("package models\n"), 0o644); err != nil {
+	if err := os.WriteFile(model, []byte("package models\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

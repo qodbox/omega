@@ -132,7 +132,7 @@ export interface paths {
         put?: never;
         /**
          * Create an account
-         * @description Answers with the new user and a fresh token pair.
+         * @description Creates the account if the address has none, then answers 202 with the same message whether the address was free or already taken: registration does not tell whether an address has an account. A taken address is left untouched. No session is opened (no token, no cookie): sign in with /auth/login afterwards. An invalid payload still gets 422.
          */
         post: operations["auth.register"];
         delete?: never;
@@ -551,22 +551,15 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The account and its tokens */
-            201: {
+            /** @description Registration received, whatever the address */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": {
-                        data?: components["schemas"]["user"];
-                        tokens?: {
-                            access_token?: string;
-                            /** @description Access token lifetime, in seconds */
-                            expires_in?: number;
-                            refresh_token?: string;
-                            /** @example Bearer */
-                            token_type?: string;
-                        };
+                        /** @example If this address can be used, the account is ready. Sign in to continue. */
+                        message: string;
                     };
                 };
             };

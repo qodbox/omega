@@ -124,7 +124,7 @@ func apiCovCall(t *testing.T, app *fiber.App, method, path, payload string) (int
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, path, err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 
 	body, _ := io.ReadAll(response.Body)
 	return response.StatusCode, string(body)
@@ -327,6 +327,10 @@ func TestApiCovRegisterDescribesUnusualTypes(t *testing.T) {
 		t.Errorf("table repliee sur le pluriel = %q", scalaire.Table)
 	}
 
+	// The unexported field holds a value, yet must stay out of the schema.
+	if sample := (apiCovPrive{Nom: "visible", interne: "cache"}); sample.interne == "" {
+		t.Fatal("le champ non exporte de l'exemple est vide")
+	}
 	prive := api.Register[apiCovPrive](registry, "prives", "prive")
 	if len(prive.Fields) != 1 || prive.Fields[0].Name != "nom" {
 		t.Errorf("un champ non exporte ne doit pas etre decrit: %v", prive.Fields)

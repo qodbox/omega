@@ -90,7 +90,7 @@ func TestEveryEngineBootsAndMigrates(t *testing.T) {
 		t.Run(e.name, func(t *testing.T) {
 			s := bootOn(t, e)
 
-			if got := s.app.DB.Dialector.Name(); got != e.connection {
+			if got := s.app.DB.Name(); got != e.connection {
 				t.Fatalf("dialecte = %q, want %q", got, e.connection)
 			}
 

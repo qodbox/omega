@@ -24,8 +24,8 @@ func TestRegisterAcceptsASolidPassword(t *testing.T) {
 	answer := s.post("/api/auth/register", map[string]any{
 		"name": "Solide", "email": "solide@integration.test", "password": "correct-horse-battery",
 	})
-	if answer.status != http.StatusCreated && answer.status != http.StatusOK {
-		t.Fatalf("status = %d — %s", answer.status, truncate(answer.raw))
+	if answer.status != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 — %s", answer.status, truncate(answer.raw))
 	}
 }
 

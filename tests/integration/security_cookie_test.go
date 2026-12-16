@@ -21,8 +21,13 @@ func browser(t *testing.T, s *server, email string) response {
 	answer := s.post("/api/auth/register", map[string]any{
 		"name": "Browser", "email": email, "password": password,
 	})
-	if answer.status != http.StatusCreated {
+	if answer.status != http.StatusAccepted {
 		t.Fatalf("register: status = %d — %s", answer.status, answer.raw)
+	}
+	// Register opens no session: the cookies come from the login.
+	answer = s.post("/api/auth/login", map[string]any{"email": email, "password": password})
+	if answer.status != http.StatusOK {
+		t.Fatalf("login: status = %d — %s", answer.status, answer.raw)
 	}
 	return answer
 }
@@ -47,6 +52,17 @@ func TestCookieLoginSetsTheThreeCookiesAndNoTokenInTheBody(t *testing.T) {
 		t.Fatalf("login: status = %d — %s", answer.status, answer.raw)
 	}
 
+	t.Run("body", func(t *testing.T) { assertCookieLoginBody(t, answer, "cookies@integration.test") })
+	t.Run("cookies", func(t *testing.T) { assertSessionCookies(t, answer) })
+	if got := answer.header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control on login = %q, want no-store", got)
+	}
+}
+
+// assertCookieLoginBody checks a cookie-mode login body: the user and the
+// expiry are there, and no token at all.
+func assertCookieLoginBody(t *testing.T, answer response, email string) {
+	t.Helper()
 	if answer.body["token_type"] != "Cookie" {
 		t.Errorf("token_type = %v, want Cookie", answer.body["token_type"])
 	}
@@ -54,31 +70,37 @@ func TestCookieLoginSetsTheThreeCookiesAndNoTokenInTheBody(t *testing.T) {
 		t.Error("expires_in is missing")
 	}
 	user, _ := answer.body["user"].(map[string]any)
-	if user["email"] != "cookies@integration.test" {
+	if user["email"] != email {
 		t.Errorf("user = %v", answer.body["user"])
 	}
 	if strings.Contains(answer.raw, "access_token") || strings.Contains(answer.raw, "refresh_token") {
 		t.Errorf("a token leaked into the body: %s", answer.raw)
 	}
+}
 
+// assertSessionCookies checks the attributes of the three session cookies.
+func assertSessionCookies(t *testing.T, answer response) {
+	t.Helper()
 	access := setCookie(answer, "omega_access")
 	if access == nil || !access.HttpOnly || access.Path != "/" || access.SameSite != http.SameSiteLaxMode || access.MaxAge <= 0 {
 		t.Errorf("omega_access = %+v", access)
+	} else if access.Secure {
+		t.Error("in testing the cookies must not require HTTPS")
 	}
 	refresh := setCookie(answer, "omega_refresh")
 	if refresh == nil || !refresh.HttpOnly || refresh.Path != "/api/auth" || refresh.SameSite != http.SameSiteStrictMode {
 		t.Errorf("omega_refresh = %+v", refresh)
 	}
+	assertCSRFCookie(t, answer)
+}
+
+// assertCSRFCookie checks the CSRF cookie: readable by the page script, so
+// never HttpOnly, and long enough to be unguessable.
+func assertCSRFCookie(t *testing.T, answer response) {
+	t.Helper()
 	csrf := setCookie(answer, "omega_csrf")
 	if csrf == nil || csrf.HttpOnly || csrf.Path != "/" || len(csrf.Value) < 40 {
 		t.Errorf("omega_csrf = %+v", csrf)
-	}
-	if access != nil && access.Secure {
-		t.Error("in testing the cookies must not require HTTPS")
-	}
-
-	if got := answer.header.Get("Cache-Control"); got != "no-store" {
-		t.Errorf("Cache-Control on login = %q, want no-store", got)
 	}
 }
 
@@ -112,13 +134,12 @@ func TestCookieUnsafeRequestWithoutCSRFIsRefused(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPut, "/api/settings/currency", strings.NewReader(`{"currency":"USD"}`))
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-CSRF-Token", "forged")
-	for name, value := range s.jar {
-		request.AddCookie(&http.Cookie{Name: name, Value: value})
-	}
+	sendCookies(request, s.jar)
 	result, err := s.app.Fiber.Test(request, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = result.Body.Close() }()
 	if result.StatusCode != http.StatusForbidden {
 		t.Errorf("forged header: status = %d, want 403", result.StatusCode)
 	}
@@ -219,11 +240,12 @@ func TestBearerModeIsUnchangedWithCookiesOn(t *testing.T) {
 	// A bearer request is never asked for a CSRF token, stale cookies or not.
 	request := httptest.NewRequest(http.MethodPost, "/api/auth/logout-all", nil)
 	request.Header.Set("Authorization", "Bearer "+s.token)
-	request.AddCookie(&http.Cookie{Name: "omega_access", Value: "stale"})
+	sendCookies(request, map[string]string{"omega_access": "stale"})
 	result, err := s.app.Fiber.Test(request, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = result.Body.Close() }()
 	if result.StatusCode != http.StatusNoContent {
 		t.Errorf("bearer logout-all: status = %d, want 204", result.StatusCode)
 	}
@@ -233,9 +255,7 @@ func TestBearerModeWhenCookiesAreDisabled(t *testing.T) {
 	s := bootWith(t, map[string]string{"AUTH_COOKIES": "false"})
 	s.cookies = true // no X-Omega-Auth header: the server decides alone
 
-	answer := s.post("/api/auth/register", map[string]any{
-		"name": "NoCookie", "email": "nocookie@integration.test", "password": password,
-	})
+	answer := s.signUp("nocookie@integration.test")
 	if answer.tokens()["access_token"] == nil {
 		t.Fatalf("with cookies off the tokens belong in the body: %s", answer.raw)
 	}
@@ -251,13 +271,12 @@ func TestWebSocketUpgradeChecksTheOrigin(t *testing.T) {
 	upgrade := func(origin string) int {
 		request := httptest.NewRequest(http.MethodGet, "/api/ws", nil)
 		request.Header.Set("Origin", origin)
-		for name, value := range s.jar {
-			request.AddCookie(&http.Cookie{Name: name, Value: value})
-		}
+		sendCookies(request, s.jar)
 		result, err := s.app.Fiber.Test(request, fiber.TestConfig{Timeout: 0, FailOnTimeout: false})
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer func() { _ = result.Body.Close() }()
 		return result.StatusCode
 	}
 

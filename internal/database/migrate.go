@@ -226,7 +226,7 @@ func isSystemTable(name string) bool {
 func suspendForeignKeys(db *gorm.DB) (func(), error) {
 	noop := func() {}
 
-	switch strings.ToLower(db.Dialector.Name()) {
+	switch strings.ToLower(db.Name()) {
 	case "sqlite":
 		if err := db.Exec("PRAGMA foreign_keys = OFF").Error; err != nil {
 			return noop, err

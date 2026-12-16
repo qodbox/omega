@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -26,9 +27,18 @@ func withDB(fn func(app *omega.App) error) error {
 	if err != nil {
 		return err
 	}
-	defer app.Shutdown()
+	defer shutdown(app)
 
 	return fn(app)
+}
+
+// shutdown stops the application at the end of a command. A failure to close
+// (the database pool, a flush) does not change the command's own result, but
+// it is reported rather than lost.
+func shutdown(app *omega.App) {
+	if err := app.Shutdown(); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "shutdown:", err)
+	}
 }
 
 // forceFlag adds the --force flag every destructive command takes. There is

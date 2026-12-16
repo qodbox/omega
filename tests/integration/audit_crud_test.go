@@ -93,6 +93,7 @@ func TestAllowWritesReopensADiscoveredTable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("requete: %v", err)
 	}
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusCreated {
 		raw, _ := io.ReadAll(response.Body)
 		t.Fatalf("status = %d, want 201 — %s", response.StatusCode, raw)

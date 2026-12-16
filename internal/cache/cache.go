@@ -1,10 +1,23 @@
+// Package cache is an in-memory cache with TTLs and request coalescing.
+//
+// It lives in the process: each API replica, worker and scheduler holds its
+// own copy, and Forget or Flush only reach the process that calls them. Use it
+// for values that are cheap to rebuild and may be stale for their TTL on
+// another replica; never for coordination (locks, counters, rate limits),
+// which belong in the database.
 package cache
 
 import (
 	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 )
+
+// ErrBuildPanicked is what the callers waiting on a Remember get when the
+// call building the value panicked: they must not mistake the zero value for
+// a cached one.
+var ErrBuildPanicked = errors.New("cache: the build function panicked")
 
 type item struct {
 	value   []byte
@@ -22,6 +35,7 @@ type Cache struct {
 	items   map[string]item
 	janitor *time.Ticker
 	stop    chan struct{}
+	closed  sync.Once
 
 	flightMu sync.Mutex
 	flights  map[string]*flight
@@ -51,7 +65,8 @@ func (c *Cache) sweep() {
 	}
 }
 
-func (c *Cache) Close() { close(c.stop) }
+// Close stops the janitor. Closing twice is harmless.
+func (c *Cache) Close() { c.closed.Do(func() { close(c.stop) }) }
 
 func (c *Cache) Put(key string, value any, ttl time.Duration) error {
 	encoded, err := json.Marshal(value)
@@ -120,7 +135,9 @@ func (c *Cache) do(key string, build func() (any, error)) (any, error) {
 		return existing.value, existing.err
 	}
 
-	current := &flight{}
+	// Until build returns, the outcome is a panic: if it does panic, the
+	// waiters see this error instead of a zero value and a nil error.
+	current := &flight{err: ErrBuildPanicked}
 	current.wg.Add(1)
 	c.flights[key] = current
 	c.flightMu.Unlock()

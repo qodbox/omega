@@ -2,6 +2,7 @@ package database
 
 import (
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -110,24 +111,28 @@ func Open(conn Connection, log zerolog.Logger, logLevel string, slow time.Durati
 		return nil, err
 	}
 
+	// The connection's credentials never reach a log line or an error: a
+	// driver that quotes its DSN when it fails (or GORM, which logs the
+	// failure) would otherwise print the password.
+	secrets := connectionSecrets(conn)
 	db, err := gorm.Open(dialector, &gorm.Config{
-		Logger:                                   newGormLogger(log, logLevel, slow),
+		Logger:                                   newGormLogger(log, logLevel, slow, secrets...),
 		DisableForeignKeyConstraintWhenMigrating: false,
 		PrepareStmt:                              true,
 		SkipDefaultTransaction:                   true,
 	})
 	if err != nil {
-		return nil, err
+		return nil, redactError(err, secrets)
 	}
 
 	if err := applyPool(db, conn); err != nil {
-		return nil, err
+		return nil, redactError(err, secrets)
 	}
 	return db, nil
 }
 
-// Chaque driver s'inscrit ici depuis son propre fichier, derriere une
-// build tag: a SQLite-only binary does not embed pgx.
+// Each driver registers here from its own file, behind a build tag: a
+// SQLite-only binary does not embed pgx.
 var dialectors = map[string]func(Connection) gorm.Dialector{}
 
 func registerDialector(build func(Connection) gorm.Dialector, aliases ...string) {
@@ -167,14 +172,39 @@ func dialector(conn Connection) (gorm.Dialector, error) {
 	return build(conn), nil
 }
 
+// SQLite accepts one writer at a time. Without the WAL journal and a busy
+// timeout, two concurrent writes (an API request and the queue worker on a
+// single-node install, say) end in an immediate SQLITE_BUSY: a request lost
+// to a collision of a few milliseconds.
+//
+//	journal_mode(WAL)   reads stop blocking writes
+//	busy_timeout(5000)  a write waits its turn instead of failing
+//	foreign_keys(1)     SQLite ignores them by default, which nobody expects
+//	_txlock=immediate   a transaction takes the write lock when it begins
+//
+// The last one matters under WAL: a transaction that reads first and writes
+// next fails outright (SQLITE_BUSY_SNAPSHOT) if someone committed in between,
+// and no timeout helps; retrying would act on stale state. Taking the write
+// lock at BEGIN makes it wait instead.
+const sqlitePragmas = "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)" +
+	"&_pragma=foreign_keys(1)&_txlock=immediate"
+
 func sqliteDSN(conn Connection) string {
+	// A hand-written DSN is taken as it stands: whoever wrote it may want an
+	// in-memory database or different pragmas.
 	if conn.DSN != "" {
 		return conn.DSN
 	}
-	if conn.Database != "" {
-		return conn.Database
+
+	path := conn.Database
+	if path == "" {
+		path = "omega.db"
 	}
-	return "omega.db"
+	separator := "?"
+	if strings.Contains(path, "?") {
+		separator = "&"
+	}
+	return path + separator + sqlitePragmas
 }
 
 func postgresDSN(conn Connection) string {
@@ -190,8 +220,23 @@ func postgresDSN(conn Connection) string {
 	if conn.TimeZone == "" {
 		conn.TimeZone = "UTC"
 	}
+	// A value with a space, a quote or a backslash is quoted: unquoted, a
+	// password like "x sslmode=disable" would end early and the rest would be
+	// read as more settings (TLS turned off). Plain values stay as they are,
+	// because the GORM driver reads TimeZone out of the string itself and does
+	// not understand quotes.
 	return fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s TimeZone=%s",
-		conn.Host, conn.Port, conn.Username, conn.Password, conn.Database, conn.SSLMode, conn.TimeZone)
+		pgValue(conn.Host), conn.Port, pgValue(conn.Username), pgValue(conn.Password),
+		pgValue(conn.Database), pgValue(conn.SSLMode), pgValue(conn.TimeZone))
+}
+
+// pgValue renders a libpq key/value value: as it is when it holds nothing
+// special, otherwise in single quotes with backslash and quote escaped.
+func pgValue(value string) string {
+	if value != "" && !strings.ContainsAny(value, " \t\r\n'\\=") {
+		return value
+	}
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(value) + "'"
 }
 
 func mysqlDSN(conn Connection) string {
@@ -207,14 +252,36 @@ func mysqlDSN(conn Connection) string {
 	if conn.TimeZone == "" {
 		conn.TimeZone = "Local"
 	}
+	// The parameters are URL-encoded: a time zone such as America/New_York
+	// would otherwise add a "/" the driver takes for the database separator.
 	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=%s&parseTime=True&loc=%s",
-		conn.Username, conn.Password, conn.Host, conn.Port, conn.Database, conn.Charset, conn.TimeZone)
+		conn.Username, conn.Password, conn.Host, conn.Port, conn.Database,
+		url.QueryEscape(conn.Charset), url.QueryEscape(conn.TimeZone))
 }
+
+// SQLite takes one writer at a time whatever the pool holds, so an unbounded
+// pool only piles up connections (each with its own page cache and file
+// handle) waiting on the same lock. Unless the configuration says otherwise,
+// a SQLite pool stays at sqliteMaxOpenConns: enough for WAL's concurrent
+// readers and for the migration lock (which needs two), small enough that a
+// burst queues in Go rather than in busy_timeout.
+const (
+	sqliteMaxOpenConns = 8
+	sqliteMaxIdleConns = 4
+)
 
 func applyPool(db *gorm.DB, conn Connection) error {
 	sqlDB, err := db.DB()
 	if err != nil {
 		return err
+	}
+	if isSQLite(conn.Driver) {
+		if conn.MaxOpenConns <= 0 {
+			conn.MaxOpenConns = sqliteMaxOpenConns
+		}
+		if conn.MaxIdleConns <= 0 {
+			conn.MaxIdleConns = min(sqliteMaxIdleConns, conn.MaxOpenConns)
+		}
 	}
 	if conn.MaxOpenConns > 0 {
 		sqlDB.SetMaxOpenConns(conn.MaxOpenConns)
@@ -226,4 +293,12 @@ func applyPool(db *gorm.DB, conn Connection) error {
 		sqlDB.SetConnMaxLifetime(conn.ConnMaxLifetime)
 	}
 	return nil
+}
+
+func isSQLite(driver string) bool {
+	switch strings.ToLower(driver) {
+	case "sqlite", "sqlite3":
+		return true
+	}
+	return false
 }

@@ -10,11 +10,13 @@ import (
 	"time"
 
 	"github.com/markbates/goth"
+	"github.com/rs/zerolog/log"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 
 	"omega/app/models"
 	request "omega/app/requests/auth"
+	"omega/internal/audit"
 	jwt "omega/internal/auth"
 	"omega/internal/events"
 	"omega/internal/validation"
@@ -25,13 +27,23 @@ var (
 	ErrInvalidRefresh     = errors.New("services: invalid refresh token")
 	ErrNoProviderEmail    = errors.New("services: the provider returned no email address")
 	ErrUnverifiedProvider = errors.New("services: the provider did not verify this email address")
+
+	// ErrRefreshRaced is a refresh token another tab rotated a moment ago,
+	// inside the reuse grace: nothing is revoked, the caller retries.
+	ErrRefreshRaced = errors.New("services: the session was refreshed by another request")
 )
+
+// passwordSpread is how many addresses' worth of failures (max each) an
+// account takes before every further attempt is slowed down.
+const passwordSpread = 10
 
 type Service struct {
 	db       *gorm.DB
 	guard    *jwt.Guard
 	events   *events.Bus
 	attempts *jwt.Attempts
+	// registerFloor is the least time Register takes, on every path.
+	registerFloor time.Duration
 }
 
 func NewService(db *gorm.DB, guard *jwt.Guard, bus *events.Bus) *Service {
@@ -51,28 +63,57 @@ type Session struct {
 	Tokens jwt.Tokens
 }
 
-func (a *Service) Register(ctx context.Context, body request.Register) (*Session, error) {
-	email := normaliseEmail(body.Email)
+// Register opens an account for a new address and answers nothing about it:
+// a taken address gets the same nil, after the same bcrypt work, with nothing
+// created, changed or sent, so registration cannot tell whether an address
+// has an account. No session is opened: the client signs in afterwards.
+// PadRegistration makes every Register call last at least floor. Creating an
+// account also writes the row, its audit entry and the registration event,
+// which a taken address skips: a floor above that work leaves nothing to time.
+func (a *Service) PadRegistration(floor time.Duration) *Service {
+	a.registerFloor = floor
+	return a
+}
 
-	var taken int64
-	if err := a.db.WithContext(ctx).Model(&models.User{}).
-		Where("email = ?", email).Count(&taken).Error; err != nil {
-		return nil, err
+// waitUntil sleeps until floor has passed since start, or ctx ends.
+func waitUntil(ctx context.Context, start time.Time, floor time.Duration) {
+	rest := floor - time.Since(start)
+	if rest <= 0 {
+		return
 	}
-	if taken > 0 {
-		return nil, validation.Failed("email", "This email address is already registered.")
+	timer := time.NewTimer(rest)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
 	}
+}
+
+func (a *Service) Register(ctx context.Context, body request.Register) error {
+	defer waitUntil(ctx, time.Now(), a.registerFloor)
 
 	user := models.User{
 		Name:  strings.TrimSpace(body.Name),
-		Email: email,
+		Email: normaliseEmail(body.Email),
 		Role:  models.RoleUser,
 	}
+	// Hashed before the lookup, on both paths: the response time does not
+	// depend on whether the address is taken.
 	if err := user.SetPassword(body.Password); err != nil {
-		return nil, err
+		return err
+	}
+
+	taken, err := a.emailTaken(ctx, user.Email)
+	if err != nil || taken {
+		return err
 	}
 	if err := a.db.WithContext(ctx).Create(&user).Error; err != nil {
-		return nil, err
+		// Another request registered the address in between: the unique
+		// index refused this one, which is answered like any taken address.
+		if taken, lookup := a.emailTaken(ctx, user.Email); lookup == nil && taken {
+			return nil
+		}
+		return err
 	}
 
 	if a.events != nil {
@@ -80,14 +121,23 @@ func (a *Service) Register(ctx context.Context, body request.Register) (*Session
 			"id": user.ID, "name": user.Name, "email": user.Email,
 		})
 	}
+	return nil
+}
 
-	return a.session(&user)
+func (a *Service) emailTaken(ctx context.Context, email string) (bool, error) {
+	var taken int64
+	err := a.db.WithContext(ctx).Model(&models.User{}).Where("email = ?", email).Count(&taken).Error
+	return taken > 0, err
 }
 
 func (a *Service) Login(ctx context.Context, body request.Login, address string) (*Session, error) {
 	email := normaliseEmail(body.Email)
 
-	if err := a.attempts.Allow(ctx, email); err != nil {
+	// Failures are counted per account and address: a stranger's wrong
+	// guesses lock the stranger, not the owner, and all of them together meet
+	// a ceiling (passwordSpread) past which the account is slowed down.
+	if err := a.attempts.AllowSpread(ctx, email, address, passwordSpread); err != nil {
+		a.audit(ctx, audit.Entry{Action: audit.LoginThrottled, IP: address})
 		return nil, err
 	}
 
@@ -97,6 +147,9 @@ func (a *Service) Login(ctx context.Context, body request.Login, address string)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		burnPasswordCheck(body.Password)
 		_ = a.attempts.Record(ctx, email, address)
+		// The address typed is never stored: it may be a password typed in
+		// the wrong field, or a stranger's address.
+		a.audit(ctx, audit.Entry{Action: audit.LoginFailed, IP: address})
 		return nil, ErrInvalidCredentials
 	}
 	if err != nil {
@@ -104,12 +157,36 @@ func (a *Service) Login(ctx context.Context, body request.Login, address string)
 	}
 	if !user.CheckPassword(body.Password) {
 		_ = a.attempts.Record(ctx, email, address)
+		a.audit(ctx, audit.Entry{
+			Action: audit.LoginFailed, SubjectType: user.TableName(), SubjectID: user.Key(), IP: address,
+		})
 		return nil, ErrInvalidCredentials
 	}
 
 	_ = a.attempts.Clear(ctx, email)
 	a.upgradeHash(ctx, &user, body.Password)
+	a.audit(ctx, audit.Entry{
+		Action: audit.LoginSucceeded, Actor: user.Key(),
+		SubjectType: user.TableName(), SubjectID: user.Key(), IP: address,
+	})
 	return a.session(&user)
+}
+
+// providerSignIn records a sign-in through an OAuth provider.
+func (a *Service) providerSignIn(ctx context.Context, user *models.User, provider string) {
+	a.audit(ctx, audit.Entry{
+		Action: audit.LoginSucceeded, Actor: user.Key(),
+		SubjectType: user.TableName(), SubjectID: user.Key(),
+		Changes: map[string]any{"provider": provider},
+	})
+}
+
+// audit records a sign-in or session event. A failure to record is logged, not answered:
+// the trail must not decide whether someone may sign in.
+func (a *Service) audit(ctx context.Context, entry audit.Entry) {
+	if err := audit.Record(ctx, a.db, entry); err != nil {
+		log.Ctx(ctx).Error().Err(err).Str("action", entry.Action).Msg("auth: could not record the audit entry")
+	}
 }
 
 // upgradeHash re-hashes a password stored at a lower bcrypt cost, now that
@@ -123,33 +200,76 @@ func (a *Service) upgradeHash(ctx context.Context, user *models.User, plain stri
 }
 
 // Refresh spends a refresh token for a new pair. A token replayed after its
-// rotation revokes its whole family (the guard logs it) and is refused.
-func (a *Service) Refresh(ctx context.Context, refreshToken string) (*Session, error) {
-	subject, err := a.guard.Subject(refreshToken)
+// rotation is the mark of a stolen token: the guard revokes its whole family
+// (logged and recorded in the audit trail with the replaying address), and
+// the event user.refresh_reused lets an application go further.
+func (a *Service) Refresh(ctx context.Context, refreshToken, address string) (*Session, error) {
+	claims, err := a.guard.RefreshClaims(refreshToken)
 	if err != nil {
 		return nil, ErrInvalidRefresh
 	}
 
 	var user models.User
-	if err := a.db.WithContext(ctx).Where("id = ?", subject).Take(&user).Error; err != nil {
+	if err := a.db.WithContext(ctx).Where("id = ?", claims.Subject).Take(&user).Error; err != nil {
+		return nil, ErrInvalidRefresh
+	}
+	// A refresh token signed before the last version bump (sign out
+	// everywhere, password change) is dead even if its row survived.
+	if claims.Version != user.TokenVersion {
 		return nil, ErrInvalidRefresh
 	}
 
 	tokens, err := a.guard.RotateGrant(refreshToken, user.Role, user.TokenVersion)
+	if errors.Is(err, jwt.ErrRaced) {
+		return nil, ErrRefreshRaced
+	}
+	if errors.Is(err, jwt.ErrReused) {
+		// No actor: whoever replayed it may be the thief or the owner.
+		a.audit(ctx, audit.Entry{
+			Action: audit.RefreshReused, SubjectType: user.TableName(), SubjectID: user.Key(), IP: address,
+		})
+		if a.events != nil {
+			_ = a.events.Emit(ctx, "user.refresh_reused", map[string]any{"id": user.ID})
+		}
+		return nil, ErrInvalidRefresh
+	}
 	if err != nil {
 		return nil, ErrInvalidRefresh
 	}
 	return &Session{User: &user, Tokens: tokens}, nil
 }
 
-func (a *Service) Logout(refreshToken string) {
-	_ = a.guard.Revoke(refreshToken)
+// Logout signs out the login a refresh token belongs to. Only a token the
+// guard accepts (signed by us, unexpired) is revoked and recorded, under the
+// account it was issued to; a forged or expired token changes nothing.
+func (a *Service) Logout(ctx context.Context, refreshToken, address string) {
+	subject, err := a.guard.Subject(refreshToken)
+	if err != nil || subject == "" {
+		return
+	}
+	if err := a.guard.Revoke(refreshToken); err != nil {
+		return
+	}
+	a.audit(ctx, audit.Entry{
+		Action: audit.Logout, Actor: subject, SubjectType: models.User{}.TableName(), SubjectID: subject, IP: address,
+	})
 }
 
 // LogoutAll signs the account out everywhere: every refresh token is revoked
 // and the token version bumped, so the access tokens in flight stop working
 // on their next request.
 func (a *Service) LogoutAll(ctx context.Context, user *models.User) error {
+	if err := a.revokeSessions(ctx, user); err != nil {
+		return err
+	}
+	a.audit(ctx, audit.Entry{
+		Action: audit.LogoutAll, Actor: user.Key(), SubjectType: user.TableName(), SubjectID: user.Key(),
+	})
+	return nil
+}
+
+// revokeSessions bumps the token version and revokes every refresh token.
+func (a *Service) revokeSessions(ctx context.Context, user *models.User) error {
 	if err := a.bumpVersion(ctx, user); err != nil {
 		return err
 	}
@@ -176,9 +296,13 @@ func (a *Service) ChangePassword(ctx context.Context, user *models.User, body re
 	if err := a.db.WithContext(ctx).Model(user).Update("password", user.Password).Error; err != nil {
 		return jwt.Tokens{}, err
 	}
-	if err := a.LogoutAll(ctx, user); err != nil {
+	if err := a.revokeSessions(ctx, user); err != nil {
 		return jwt.Tokens{}, err
 	}
+	a.audit(ctx, audit.Entry{
+		Action: audit.PasswordChanged, Actor: user.Key(), SubjectType: user.TableName(), SubjectID: user.Key(),
+		Changes: map[string]any{"sessions_revoked": true},
+	})
 
 	return a.guard.IssueGrant(jwt.Grant{Subject: user.Key(), Role: user.Role, Version: user.TokenVersion})
 }
@@ -189,14 +313,30 @@ func (a *Service) SignInWithProvider(ctx context.Context, external goth.User) (*
 		return nil, ErrNoProviderEmail
 	}
 
-	trusted := providerVerifiedEmail(external)
+	// An address the provider did not verify is refused before any lookup,
+	// whether an account holds it or not: answering differently would tell
+	// whoever controls such a provider account which addresses are registered
+	// here, and creating an account from it would let anyone claim an address
+	// they cannot read.
+	if !providerVerifiedEmail(external) {
+		return nil, ErrUnverifiedProvider
+	}
 
 	var user models.User
 	err := a.db.WithContext(ctx).Where("email = ?", email).Take(&user).Error
 	if err == nil {
-		if !trusted {
-			return nil, ErrUnverifiedProvider
+		if !user.IsVerified() {
+			// Nobody ever proved they read this mailbox, so the account may
+			// have been opened by someone else with the address, waiting for
+			// its owner to sign in with a provider (account pre-hijacking).
+			// The provider proved ownership: the account is taken back before
+			// anything opens, the unknown password replaced and every session
+			// it had cut.
+			if err := a.reclaim(ctx, &user); err != nil {
+				return nil, err
+			}
 		}
+		a.providerSignIn(ctx, &user, external.Provider)
 		return a.session(&user)
 	}
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -208,10 +348,8 @@ func (a *Service) SignInWithProvider(ctx context.Context, external goth.User) (*
 		Email: email,
 		Role:  models.RoleUser,
 	}
-	if trusted {
-		verified := time.Now()
-		user.EmailVerifiedAt = &verified
-	}
+	verified := time.Now()
+	user.EmailVerifiedAt = &verified
 
 	password, err := unguessable()
 	if err != nil {
@@ -223,7 +361,37 @@ func (a *Service) SignInWithProvider(ctx context.Context, external goth.User) (*
 	if err := a.db.WithContext(ctx).Create(&user).Error; err != nil {
 		return nil, err
 	}
+	a.providerSignIn(ctx, &user, external.Provider)
 	return a.session(&user)
+}
+
+// reclaim hands an unverified account to the person a provider vouches for:
+// a fresh unguessable password, the address marked verified, and every
+// session the account had revoked.
+func (a *Service) reclaim(ctx context.Context, user *models.User) error {
+	password, err := unguessable()
+	if err != nil {
+		return err
+	}
+	if err := user.SetPassword(password); err != nil {
+		return err
+	}
+	verified := time.Now()
+	user.EmailVerifiedAt = &verified
+	if err := a.db.WithContext(ctx).Model(user).Updates(map[string]any{
+		"password":          user.Password,
+		"email_verified_at": user.EmailVerifiedAt,
+	}).Error; err != nil {
+		return err
+	}
+	if err := a.revokeSessions(ctx, user); err != nil {
+		return err
+	}
+	a.audit(ctx, audit.Entry{
+		Action: audit.SessionsRevoked, SubjectType: user.TableName(), SubjectID: user.Key(),
+		Changes: map[string]any{"reason": "provider_reclaim"},
+	})
+	return nil
 }
 
 func (a *Service) session(user *models.User) (*Session, error) {
@@ -234,7 +402,16 @@ func (a *Service) session(user *models.User) (*Session, error) {
 	return &Session{User: user, Tokens: tokens}, nil
 }
 
+// providerVerifiedEmail reports whether the provider vouches for the address.
+// GitHub sends no flag, but goth only ever returns a verified one there: the
+// public profile email can only be chosen among verified addresses, and the
+// fallback picks the primary address only when it is verified. Every other
+// provider must say so in its profile (email_verified, verified_email or
+// verified).
 func providerVerifiedEmail(external goth.User) bool {
+	if external.Provider == "github" {
+		return true
+	}
 	for _, key := range []string{"email_verified", "verified_email", "verified"} {
 		switch flag := external.RawData[key].(type) {
 		case bool:

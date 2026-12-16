@@ -1,204 +1,159 @@
 package auth
 
 import (
-	"bytes"
-	"compress/gzip"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/extractors"
-	"github.com/gofiber/fiber/v3/middleware/session"
 	"github.com/markbates/goth"
-	"github.com/markbates/goth/gothic"
 )
 
-// The OAuth round trip used to go through shareed2k/goth_fiber, which only
-// speaks Fiber v2. This is the same glue around markbates/goth, kept to what
-// the social controller needs: begin, then complete with the state checked.
+// The round trip through a provider. The state that ties the callback to the
+// browser that started the sign-in is drawn here, never read from the request,
+// and it rides with the provider's session in a short signed HttpOnly cookie
+// scoped to that provider's two routes. Nothing is kept in server memory: a
+// flood of redirects costs no storage, and any replica can finish the trip.
+const (
+	CookieOAuth = "omega_oauth"
+	OAuthTTL    = 10 * time.Minute
+
+	oauthPurpose = "oauth-trip"
+)
 
 var (
-	ErrStateMismatch  = errors.New("auth: oauth state token mismatch")
-	ErrNoOAuthSession = errors.New("auth: no oauth session matches this request")
+	// ErrOAuthState is a callback that does not finish a sign-in this browser
+	// started: no cookie, a forged or expired one, another provider's, or a
+	// state that does not match.
+	ErrOAuthState = errors.New("auth: this provider callback does not match a sign-in started here")
+
+	// ErrStateMismatch is kept for callers that matched on it: it is the
+	// same refusal.
+	ErrStateMismatch = ErrOAuthState
 )
 
-// oauthSessionTTL matches the lifetime the goth_fiber session store had.
-const oauthSessionTTL = 24 * time.Hour
-
-var oauthSessions = session.NewStore(session.Config{
-	Extractor:      extractors.FromCookie(gothic.SessionName),
-	CookieHTTPOnly: true,
-	IdleTimeout:    oauthSessionTTL,
-})
-
-// BeginOAuth sends the browser to the provider's consent page, after storing
-// the provider session (and the state it was started with) server side.
-func BeginOAuth(c fiber.Ctx, providerName string) error {
-	target, err := OAuthURL(c, providerName)
-	if err != nil {
-		return c.Status(fiber.StatusBadRequest).SendString(err.Error())
-	}
-	return c.Redirect().Status(fiber.StatusTemporaryRedirect).To(target)
+type oauthTrip struct {
+	Provider string `json:"p"`
+	State    string `json:"s"`
+	Expires  int64  `json:"x"`
+	Session  string `json:"m"`
 }
 
-// OAuthURL starts the provider session and returns the URL to send the user to.
-func OAuthURL(c fiber.Ctx, providerName string) (string, error) {
-	provider, err := goth.GetProvider(providerName)
+// BeginOAuth returns the provider's authorization URL for a state drawn here,
+// and stores the trip in the browser. Whatever ?state= the request carries is
+// ignored: a state chosen by the client is what a login CSRF needs.
+func (g *Guard) BeginOAuth(c fiber.Ctx, name string) (string, error) {
+	provider, err := goth.GetProvider(name)
 	if err != nil {
 		return "", err
 	}
 
-	state, err := oauthState(c)
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	state := base64.RawURLEncoding.EncodeToString(raw)
+
+	session, err := provider.BeginAuth(state)
+	if err != nil {
+		return "", err
+	}
+	location, err := session.GetAuthURL()
 	if err != nil {
 		return "", err
 	}
 
-	sess, err := provider.BeginAuth(state)
+	encoded, err := json.Marshal(oauthTrip{
+		Provider: name,
+		State:    state,
+		Expires:  time.Now().Add(OAuthTTL).Unix(),
+		Session:  session.Marshal(),
+	})
 	if err != nil {
 		return "", err
 	}
+	payload := base64.RawURLEncoding.EncodeToString(encoded)
 
-	target, err := sess.GetAuthURL()
-	if err != nil {
-		return "", err
-	}
-
-	if err := storeOAuth(c, providerName, sess.Marshal()); err != nil {
-		return "", err
-	}
-	return target, nil
+	g.oauthCookie(c, oauthPath(c), payload+"."+g.Digest(oauthPurpose, payload), int(OAuthTTL.Seconds()))
+	return location, nil
 }
 
-// CompleteOAuth finishes the round trip on the callback: it reloads the
-// provider session, refuses a state that differs from the one the round trip
-// started with, then fetches the user. The session is always ended.
-func CompleteOAuth(c fiber.Ctx, providerName string) (goth.User, error) {
-	provider, err := goth.GetProvider(providerName)
+// CompleteOAuth finishes the trip BeginOAuth started in this browser: the
+// cookie must be genuine, unexpired and made for this provider, and the state
+// the provider sends back must be the one drawn for it. The cookie is spent
+// whatever the outcome.
+func (g *Guard) CompleteOAuth(c fiber.Ctx, name string) (goth.User, error) {
+	raw := c.Cookies(CookieOAuth)
+	g.oauthCookie(c, oauthPath(c), "", -1)
+
+	payload, signature, found := strings.Cut(raw, ".")
+	if !found || payload == "" {
+		return goth.User{}, ErrOAuthState
+	}
+	if !g.MatchDigest(oauthPurpose, payload, signature) {
+		return goth.User{}, ErrOAuthState
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(payload)
+	if err != nil {
+		return goth.User{}, ErrOAuthState
+	}
+	var trip oauthTrip
+	if err := json.Unmarshal(decoded, &trip); err != nil {
+		return goth.User{}, ErrOAuthState
+	}
+	if trip.Provider != name || !time.Now().Before(time.Unix(trip.Expires, 0)) {
+		return goth.User{}, ErrOAuthState
+	}
+	returned := c.Query("state")
+	if returned == "" || subtle.ConstantTimeCompare([]byte(returned), []byte(trip.State)) != 1 {
+		return goth.User{}, ErrOAuthState
+	}
+
+	provider, err := goth.GetProvider(name)
 	if err != nil {
 		return goth.User{}, err
 	}
-
-	value, err := loadOAuth(c, providerName)
+	session, err := provider.UnmarshalSession(trip.Session)
 	if err != nil {
+		return goth.User{}, ErrOAuthState
+	}
+	if _, err := session.Authorize(provider, queryParams{c}); err != nil {
 		return goth.User{}, err
 	}
-	defer endOAuth(c)
-
-	sess, err := provider.UnmarshalSession(value)
-	if err != nil {
-		return goth.User{}, err
-	}
-
-	if err := validateState(c, sess); err != nil {
-		return goth.User{}, err
-	}
-
-	if user, err := provider.FetchUser(sess); err == nil {
-		return user, nil
-	}
-
-	if _, err := sess.Authorize(provider, oauthParams{c: c}); err != nil {
-		return goth.User{}, err
-	}
-
-	if err := storeOAuth(c, providerName, sess.Marshal()); err != nil {
-		return goth.User{}, err
-	}
-	return provider.FetchUser(sess)
+	return provider.FetchUser(session)
 }
 
-type oauthParams struct{ c fiber.Ctx }
-
-func (p oauthParams) Get(key string) string { return p.c.Query(key) }
-
-// oauthState keeps a state the caller passed and otherwise draws an
-// unguessable one, so the callback can be tied to this browser.
-func oauthState(c fiber.Ctx) (string, error) {
-	if state := c.Query("state"); state != "" {
-		return state, nil
-	}
-
-	nonce := make([]byte, 64)
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", fmt.Errorf("auth: no randomness for the oauth state: %w", err)
-	}
-	return base64.URLEncoding.EncodeToString(nonce), nil
+// oauthPath scopes the cookie to /…/auth/<provider>, which covers its
+// callback and nothing else.
+func oauthPath(c fiber.Ctx) string {
+	return strings.TrimSuffix(c.Path(), "/callback")
 }
 
-func validateState(c fiber.Ctx, sess goth.Session) error {
-	raw, err := sess.GetAuthURL()
-	if err != nil {
-		return err
+// oauthCookie is Lax, not Strict: the provider brings the browser back with a
+// cross-site top-level navigation, which a Strict cookie would not ride.
+func (g *Guard) oauthCookie(c fiber.Ctx, path, value string, maxAge int) {
+	k := g.cfg.Cookies
+	cookie := &fiber.Cookie{
+		Name:     CookieOAuth,
+		Value:    value,
+		Path:     path,
+		Domain:   k.Domain,
+		MaxAge:   maxAge,
+		Secure:   k.Secure,
+		HTTPOnly: true,
+		SameSite: fiber.CookieSameSiteLaxMode,
 	}
-
-	authURL, err := url.Parse(raw)
-	if err != nil {
-		return err
+	if maxAge < 0 {
+		cookie.Expires = time.Unix(0, 0)
 	}
-
-	original := authURL.Query().Get("state")
-	if original != "" && original != c.Query("state") {
-		return ErrStateMismatch
-	}
-	return nil
+	c.Cookie(cookie)
 }
 
-func storeOAuth(c fiber.Ctx, key, value string) error {
-	sess, err := oauthSessions.Get(c)
-	if err != nil {
-		return err
-	}
-	defer sess.Release()
+// queryParams hands the provider what it reads from its callback (the code).
+type queryParams struct{ c fiber.Ctx }
 
-	var packed bytes.Buffer
-	gz := gzip.NewWriter(&packed)
-	if _, err := gz.Write([]byte(value)); err != nil {
-		return err
-	}
-	if err := gz.Close(); err != nil {
-		return err
-	}
-
-	sess.Set(key, packed.String())
-	return sess.Save()
-}
-
-func loadOAuth(c fiber.Ctx, key string) (string, error) {
-	sess, err := oauthSessions.Get(c)
-	if err != nil {
-		return "", err
-	}
-	defer sess.Release()
-
-	raw, ok := sess.Get(key).(string)
-	if !ok {
-		return "", ErrNoOAuthSession
-	}
-
-	reader, err := gzip.NewReader(strings.NewReader(raw))
-	if err != nil {
-		return "", ErrNoOAuthSession
-	}
-	defer reader.Close()
-
-	value, err := io.ReadAll(reader)
-	if err != nil {
-		return "", ErrNoOAuthSession
-	}
-	return string(value), nil
-}
-
-func endOAuth(c fiber.Ctx) {
-	sess, err := oauthSessions.Get(c)
-	if err != nil {
-		return
-	}
-	defer sess.Release()
-	_ = sess.Destroy()
-}
+func (p queryParams) Get(key string) string { return p.c.Query(key) }

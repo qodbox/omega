@@ -22,6 +22,81 @@ var skipped = map[string]bool{
 	".claude":      true,
 }
 
+// newOptions are the flags of `omega new`.
+type newOptions struct {
+	module  string
+	withWeb bool
+	noGit   bool
+}
+
+// runNew creates the project name from the Omega project around the working
+// directory: copy, module rename, a fresh .env, then git init.
+func runNew(name string, opts newOptions) error {
+	target, module, source, err := planNew(name, opts.module)
+	if err != nil {
+		return err
+	}
+	if err := scaffold(source, target, module, opts); err != nil {
+		return err
+	}
+	printNextSteps(name, opts.withWeb)
+	return nil
+}
+
+// planNew resolves where the project goes, its module path and the project it
+// is copied from, and refuses an existing target or an invalid module path.
+func planNew(name, module string) (target, resolved, source string, err error) {
+	target, err = filepath.Abs(name)
+	if err != nil {
+		return "", "", "", err
+	}
+	if _, statErr := os.Stat(target); statErr == nil {
+		return "", "", "", fmt.Errorf("%s already exists", name)
+	}
+	source, found := projectRoot()
+	if !found {
+		return "", "", "", fmt.Errorf("run this from an Omega project, or install the binary from one")
+	}
+	if module == "" {
+		module = filepath.Base(target)
+	}
+	if err := checkModule(module); err != nil {
+		return "", "", "", err
+	}
+	return target, module, source, nil
+}
+
+// scaffold copies source into target and makes it a project of its own.
+func scaffold(source, target, module string, opts newOptions) error {
+	if err := copyTree(source, target, opts.withWeb); err != nil {
+		return err
+	}
+	if err := rename(target, module); err != nil {
+		return err
+	}
+	if err := writeEnv(target); err != nil {
+		return err
+	}
+	if !opts.noGit {
+		initGit(target)
+	}
+	return nil
+}
+
+func printNextSteps(name string, withWeb bool) {
+	fmt.Printf(`
+  %s is ready.
+
+    cd %s
+    go run ./cmd/omega migrate:fresh --seed
+    go run ./cmd/omega serve
+`, name, name)
+	if withWeb {
+		fmt.Printf("    cd web && bun install && bun run dev\n")
+	}
+	fmt.Println()
+}
+
 func newCommand() *cobra.Command {
 	var (
 		module  string
@@ -34,48 +109,7 @@ func newCommand() *cobra.Command {
 		Short: "Create a new project from this one",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name := args[0]
-			target, err := filepath.Abs(name)
-			if err != nil {
-				return err
-			}
-			if _, err := os.Stat(target); err == nil {
-				return fmt.Errorf("%s already exists", name)
-			}
-
-			source, found := projectRoot()
-			if !found {
-				return fmt.Errorf("run this from an Omega project, or install the binary from one")
-			}
-			if module == "" {
-				module = filepath.Base(target)
-			}
-
-			if err := copyTree(source, target, withWeb); err != nil {
-				return err
-			}
-			if err := rename(target, module); err != nil {
-				return err
-			}
-			if err := writeEnv(target); err != nil {
-				return err
-			}
-			if !noGit {
-				initGit(target)
-			}
-
-			fmt.Printf(`
-  %s is ready.
-
-    cd %s
-    go run ./cmd/omega migrate:fresh --seed
-    go run ./cmd/omega serve
-`, name, name)
-			if withWeb {
-				fmt.Printf("    cd web && bun install && bun run dev\n")
-			}
-			fmt.Println()
-			return nil
+			return runNew(args[0], newOptions{module: module, withWeb: withWeb, noGit: noGit})
 		},
 	}
 
@@ -83,6 +117,45 @@ func newCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&withWeb, "web", false, "include the Nuxt interface")
 	cmd.Flags().BoolVar(&noGit, "no-git", false, "skip git init")
 	return cmd
+}
+
+// checkModule refuses a module path the go tool would reject, or one that
+// would break out of the quoted import paths rename writes it into: segments
+// of letters, digits and . _ ~ -, separated by single slashes.
+func checkModule(module string) error {
+	invalid := fmt.Errorf("new: module path %q: use letters, digits, '.', '_', '~', '-' and '/' between segments (or pass --module)", module)
+	if module == "" || len(module) > 255 {
+		return invalid
+	}
+	for _, segment := range strings.Split(module, "/") {
+		if !validSegment(segment) {
+			return invalid
+		}
+	}
+	return nil
+}
+
+// validSegment accepts one segment of a module path: not empty, not . or ..,
+// not starting with '-', and made of letters, digits and . _ ~ - only.
+func validSegment(segment string) bool {
+	if segment == "" || segment == "." || segment == ".." || strings.HasPrefix(segment, "-") {
+		return false
+	}
+	for _, r := range segment {
+		if !validModuleRune(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validModuleRune(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return true
+	default:
+		return r == '.' || r == '_' || r == '~' || r == '-'
+	}
 }
 
 func projectRoot() (string, bool) {
@@ -106,64 +179,89 @@ func projectRoot() (string, bool) {
 	}
 }
 
+// copyTree copies the project at source into target. Both sides go through an
+// os.Root: a read or a write can only reach a file inside its own tree, even
+// through a symbolic link or a path swapped while the walk runs. A link in the
+// source that points out of it is refused, not followed.
 func copyTree(source, target string, withWeb bool) error {
-	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
+	info, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(target, info.Mode().Perm()); err != nil {
+		return err
+	}
+	from, err := os.OpenRoot(source)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = from.Close() }()
+	to, err := os.OpenRoot(target)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = to.Close() }()
 
-		relative, err := filepath.Rel(source, path)
+	return fs.WalkDir(from.FS(), ".", func(relative string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if relative == "." {
-			return os.MkdirAll(target, 0o755)
-		}
-
-		first, _, _ := strings.Cut(relative, string(os.PathSeparator))
-		if skipped[first] || skipped[entry.Name()] {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
 			return nil
 		}
-		if !withWeb && first == "web" {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if strings.HasSuffix(entry.Name(), ".db") ||
-			strings.HasSuffix(entry.Name(), ".db-wal") ||
-			strings.HasSuffix(entry.Name(), ".db-shm") ||
-			entry.Name() == ".env" ||
-			strings.HasSuffix(entry.Name(), ".log") {
-			return nil
-		}
-
-		destination := filepath.Join(target, relative)
-		if entry.IsDir() {
-			return os.MkdirAll(destination, 0o755)
-		}
-
-		content, err := os.ReadFile(path)
-		if err != nil {
+		if skip, err := copySkipped(relative, entry, withWeb); skip || err != nil {
 			return err
 		}
 		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(destination, content, info.Mode())
+		if entry.IsDir() {
+			return to.MkdirAll(relative, info.Mode().Perm())
+		}
+		content, err := from.ReadFile(relative)
+		if err != nil {
+			return err
+		}
+		return to.WriteFile(relative, content, info.Mode().Perm())
 	})
 }
 
+// copySkipped reports an entry copyTree leaves out: build output and local
+// state (skipped), the web front when it is not wanted, databases, logs and
+// the .env. A skipped directory returns fs.SkipDir so the walk stays out.
+func copySkipped(relative string, entry fs.DirEntry, withWeb bool) (bool, error) {
+	first, _, _ := strings.Cut(relative, "/")
+	if skipped[first] || skipped[entry.Name()] || (!withWeb && first == "web") {
+		if entry.IsDir() {
+			return true, fs.SkipDir
+		}
+		return true, nil
+	}
+	name := entry.Name()
+	if strings.HasSuffix(name, ".db") ||
+		strings.HasSuffix(name, ".db-wal") ||
+		strings.HasSuffix(name, ".db-shm") ||
+		name == ".env" ||
+		strings.HasSuffix(name, ".log") {
+		return true, nil
+	}
+	return false, nil
+}
+
+// rename moves the copied project to its own module path, through a root
+// scoped to target.
 func rename(target, module string) error {
 	if module == "omega" {
 		return nil
 	}
+	root, err := os.OpenRoot(target)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
 
-	return filepath.WalkDir(target, func(path string, entry fs.DirEntry, err error) error {
+	return fs.WalkDir(root.FS(), ".", func(relative string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
 		}
@@ -173,7 +271,7 @@ func rename(target, module string) error {
 			return nil
 		}
 
-		content, err := os.ReadFile(path)
+		content, err := root.ReadFile(relative)
 		if err != nil {
 			return err
 		}
@@ -187,12 +285,19 @@ func rename(target, module string) error {
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(path, []byte(text), info.Mode())
+		return root.WriteFile(relative, []byte(text), info.Mode().Perm())
 	})
 }
 
+// writeEnv writes the new project's .env from its .env.example, with a fresh
+// AUTH_SECRET, inside target only.
 func writeEnv(target string) error {
-	example, err := os.ReadFile(filepath.Join(target, ".env.example"))
+	root, err := os.OpenRoot(target)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = root.Close() }()
+	example, err := root.ReadFile(".env.example")
 	if err != nil {
 		return nil
 	}
@@ -204,7 +309,7 @@ func writeEnv(target string) error {
 	secret := base64.StdEncoding.EncodeToString(raw)
 
 	content := strings.Replace(string(example), "AUTH_SECRET=", "AUTH_SECRET="+secret, 1)
-	return os.WriteFile(filepath.Join(target, ".env"), []byte(content), 0o600)
+	return root.WriteFile(".env", []byte(content), 0o600)
 }
 
 func initGit(target string) {

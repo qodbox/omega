@@ -97,11 +97,11 @@ func (b *Controller) Cancel(c fiber.Ctx) error {
 		return err
 	}
 
-	var body request.Cancel
+	body := &request.Cancel{}
 	// The body is optional: cancelling with no body means "at period end".
 	if len(c.Body()) > 0 {
-		if err := c.Bind().Body(&body); err != nil {
-			return fiber.NewError(fiber.StatusBadRequest, "Malformed body.")
+		if body, err = validation.Bind[request.Cancel](c); err != nil {
+			return err
 		}
 	}
 
@@ -197,6 +197,8 @@ func translate(err error) error {
 		return fiber.NewError(fiber.StatusUnprocessableEntity, "Unknown plan.")
 	case errors.Is(err, service.ErrPlanUnpriced):
 		return fiber.NewError(fiber.StatusServiceUnavailable, "This plan is not on sale yet.")
+	case errors.Is(err, service.ErrAlreadySubscribed):
+		return fiber.NewError(fiber.StatusConflict, "This account already has a live subscription. Change plan from the billing portal.")
 	case errors.Is(err, service.ErrNoSubscription):
 		return fiber.NewError(fiber.StatusNotFound, "No subscription to change.")
 	case errors.Is(err, service.ErrNoCustomer):

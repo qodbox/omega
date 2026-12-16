@@ -19,13 +19,16 @@ import (
 )
 
 type authSettings struct {
-	Secret      string         `mapstructure:"secret"`
-	AccessTTL   time.Duration  `mapstructure:"access_ttl"`
-	RefreshTTL  time.Duration  `mapstructure:"refresh_ttl"`
-	ReuseGrace  time.Duration  `mapstructure:"reuse_grace"`
-	CallbackURL string         `mapstructure:"callback_url"`
-	Providers   []jwt.Social   `mapstructure:"providers"`
-	Cookies     cookieSettings `mapstructure:"cookies"`
+	Secret         string         `mapstructure:"secret"`
+	PreviousSecret string         `mapstructure:"previous_secret"`
+	Issuer         string         `mapstructure:"issuer"`
+	AccessTTL      time.Duration  `mapstructure:"access_ttl"`
+	RefreshTTL     time.Duration  `mapstructure:"refresh_ttl"`
+	MaxSession     time.Duration  `mapstructure:"max_session"`
+	ReuseGrace     time.Duration  `mapstructure:"reuse_grace"`
+	CallbackURL    string         `mapstructure:"callback_url"`
+	Providers      []jwt.Social   `mapstructure:"providers"`
+	Cookies        cookieSettings `mapstructure:"cookies"`
 }
 
 type cookieSettings struct {
@@ -104,19 +107,29 @@ func registerAuth(app *omega.App, group fiber.Router, registry *api.Registry) (*
 	if err := checkSecret(settings.Secret, app.Cfg.Env()); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(settings.PreviousSecret) != "" {
+		// The secret being rotated out still verifies tokens: it must be as
+		// strong as the one that replaces it.
+		if err := checkSecret(settings.PreviousSecret, app.Cfg.Env()); err != nil {
+			return nil, fmt.Errorf("routes: auth.previous_secret: %w", err)
+		}
+	}
 	cookies, err := cookieConfig(app, settings.Cookies)
 	if err != nil {
 		return nil, err
 	}
 
 	guard := jwt.New(jwt.Config{
-		Secret:     settings.Secret,
-		AccessTTL:  settings.AccessTTL,
-		RefreshTTL: settings.RefreshTTL,
-		Store:      jwt.NewStore(app.DB),
-		Loader:     userLoader(app),
-		Cookies:    cookies,
-		ReuseGrace: settings.ReuseGrace,
+		Secret:         settings.Secret,
+		PreviousSecret: settings.PreviousSecret,
+		Issuer:         strings.TrimSpace(settings.Issuer),
+		AccessTTL:      settings.AccessTTL,
+		RefreshTTL:     settings.RefreshTTL,
+		MaxSession:     settings.MaxSession,
+		Store:          jwt.NewStore(app.DB),
+		Loader:         userLoader(app),
+		Cookies:        cookies,
+		ReuseGrace:     settings.ReuseGrace,
 		OnReuse: func(subject, family string) {
 			app.Log.Warn().Str("event", "refresh_token_reuse").Str("subject", subject).Str("family", family).
 				Msg("security: a rotated refresh token was replayed — the whole login family was revoked")
@@ -135,6 +148,7 @@ func registerAuth(app *omega.App, group fiber.Router, registry *api.Registry) (*
 	}
 
 	service := service.NewService(app.DB, guard, app.Events).
+		PadRegistration(app.Cfg.Duration("auth.register_floor")).
 		Throttle(jwt.NewAttempts(
 			app.DB,
 			app.Cfg.IntOr("app.ratelimit.account.max", 8),

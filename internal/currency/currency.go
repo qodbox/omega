@@ -13,7 +13,10 @@ package currency
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -77,7 +80,19 @@ const (
 	// DefaultTTL is how long a rate is served before it is fetched again. Rates
 	// move once a day; a dashboard must not call a third party on every glance.
 	DefaultTTL = 12 * time.Hour
+
+	// RetryAfter is how long a failed fetch keeps the provider from being
+	// asked again on demand. Without it, every request made while the
+	// provider is down would wait for its own timeout.
+	RetryAfter = time.Minute
+
+	// maxBody bounds the provider's answer: a few dozen rates fit in a couple
+	// of kilobytes, a misbehaving endpoint must not fill the memory.
+	maxBody = 1 << 20
 )
+
+// ErrNoRate reports an answer from the provider that holds no usable rate.
+var ErrNoRate = errors.New("currency: the rate provider returned no usable rate")
 
 // Config is what an exchange needs. Every field has a working default.
 type Config struct {
@@ -103,6 +118,14 @@ type Exchange struct {
 	mu      sync.RWMutex
 	rates   map[string]float64
 	fetched time.Time
+	// retryAt holds on-demand fetches back after a failure.
+	retryAt time.Time
+
+	// fetching lets one fetch run at a time: a burst of requests on an
+	// expired table asks the provider once, not once per request.
+	fetching sync.Mutex
+	// now is the clock, replaced by the tests.
+	now func() time.Time
 }
 
 // New builds an exchange, filling in the defaults.
@@ -130,6 +153,7 @@ func New(cfg Config) *Exchange {
 		ttl:      ttl,
 		units:    offered(base, cfg.Available),
 		http:     &http.Client{Timeout: timeout},
+		now:      time.Now,
 	}
 }
 
@@ -170,28 +194,70 @@ func (e *Exchange) Normalise(code string) string {
 // When the provider does not answer, the last table still held is served; with
 // none at all, a table where only the base means anything — which is to say, no
 // conversion. An unavailable rate is not a failure: the base beats nothing.
+//
+// A caller never waits on the provider when a table is held: an expired one is
+// served as it stands while a single background fetch replaces it. Only the
+// very first call, with nothing to serve, waits — and calls arriving
+// meanwhile wait for that same fetch instead of starting their own. After a
+// failure the provider is left alone for RetryAfter.
 func (e *Exchange) Rates(ctx context.Context) map[string]float64 {
-	e.mu.RLock()
-	known, fresh := e.rates, e.rates != nil && time.Since(e.fetched) < e.ttl
-	e.mu.RUnlock()
+	known, fresh, held := e.snapshot()
+	if fresh || held {
+		return fallback(known, e.base)
+	}
 
-	if fresh {
+	if known != nil {
+		if e.fetching.TryLock() {
+			go func() {
+				defer e.fetching.Unlock()
+				// Detached from the request: the request is not waiting.
+				e.store(e.fetch(context.WithoutCancel(ctx)))
+			}()
+		}
 		return copyOf(known)
 	}
 
-	fetched, err := e.fetch(ctx)
-	if err != nil || len(fetched) == 0 {
-		if known != nil {
-			return copyOf(known)
-		}
-		return map[string]float64{e.base: 1}
+	e.fetching.Lock()
+	defer e.fetching.Unlock()
+	// Another caller may have fetched, or failed, while this one waited.
+	if known, fresh, held = e.snapshot(); fresh || held {
+		return fallback(known, e.base)
 	}
-
-	e.mu.Lock()
-	e.rates, e.fetched = fetched, time.Now()
-	e.mu.Unlock()
-
+	fetched, err := e.fetch(ctx)
+	e.store(fetched, err)
+	if err != nil {
+		return fallback(nil, e.base)
+	}
 	return copyOf(fetched)
+}
+
+// snapshot reads the table, whether it is fresh, and whether fetching is held
+// back after a recent failure.
+func (e *Exchange) snapshot() (known map[string]float64, fresh, held bool) {
+	now := e.now()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.rates, e.rates != nil && now.Sub(e.fetched) < e.ttl, now.Before(e.retryAt)
+}
+
+// store records the outcome of a fetch: a new table, or the time before
+// which the provider is not asked again on demand.
+func (e *Exchange) store(fetched map[string]float64, err error) {
+	now := e.now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err != nil {
+		e.retryAt = now.Add(RetryAfter)
+		return
+	}
+	e.rates, e.fetched, e.retryAt = fetched, now, time.Time{}
+}
+
+func fallback(known map[string]float64, base string) map[string]float64 {
+	if known != nil {
+		return copyOf(known)
+	}
+	return map[string]float64{base: 1}
 }
 
 // Rate returns the rate from the base currency to one other, and whether it is
@@ -208,15 +274,11 @@ func (e *Exchange) Rate(ctx context.Context, to string) (float64, bool) {
 // Refresh fetches the rates now, whatever the cache holds. The scheduler calls
 // it, so that no visitor pays for the wait on a remote call.
 func (e *Exchange) Refresh(ctx context.Context) error {
+	e.fetching.Lock()
+	defer e.fetching.Unlock()
 	fetched, err := e.fetch(ctx)
-	if err != nil {
-		return err
-	}
-
-	e.mu.Lock()
-	e.rates, e.fetched = fetched, time.Now()
-	e.mu.Unlock()
-	return nil
+	e.store(fetched, err)
+	return err
 }
 
 // Convert moves a minor-unit amount — cents, and their equivalent elsewhere —
@@ -226,19 +288,12 @@ func (e *Exchange) Refresh(ctx context.Context) error {
 // With no usable rate the amount is returned unchanged, still in the base
 // currency: the caller reads Rate when it needs to know which it got.
 func (e *Exchange) Convert(ctx context.Context, minor int64, to string) int64 {
+	to = normalise(to)
 	rate, ok := e.Rate(ctx, to)
-	if !ok {
+	if !ok || to == e.base {
 		return minor
 	}
-	if rate == 1 {
-		return minor
-	}
-
-	converted := float64(minor) * rate
-	if converted < 0 {
-		return int64(converted - 0.5)
-	}
-	return int64(converted + 0.5)
+	return rescale(minor, rate, decimalsOf(e.base), decimalsOf(to))
 }
 
 // ConvertFrom moves a minor-unit amount between two currencies, neither of
@@ -267,11 +322,62 @@ func (e *Exchange) ConvertFrom(ctx context.Context, minor int64, from, to string
 		return minor
 	}
 
-	converted := float64(minor) * target / source
-	if converted < 0 {
-		return int64(converted - 0.5)
+	return rescale(minor, target/source, decimalsOf(from), decimalsOf(to))
+}
+
+// rescale applies a rate quoted in major units to an amount held in minor
+// units. A rate says how many yen one euro buys, not how many yen one cent
+// buys: the amount is moved from the source's minor unit to the target's by
+// 10^(decimals(to) - decimals(from)), so 10.00 EUR (1000 cents) at 160 is
+// 1600 yen, not 160000. The result is rounded half away from zero, and an
+// amount beyond what an int64 holds saturates instead of wrapping around.
+func rescale(minor int64, rate float64, fromDecimals, toDecimals int) int64 {
+	converted := float64(minor) * rate
+	if shift := toDecimals - fromDecimals; shift > 0 {
+		converted *= math.Pow10(shift)
+	} else if shift < 0 {
+		// Dividing by an exact power of ten loses less than multiplying by
+		// its inexact inverse (0.01 has no exact binary form).
+		converted /= math.Pow10(-shift)
 	}
-	return int64(converted + 0.5)
+
+	converted = math.Round(converted)
+	switch {
+	case math.IsNaN(converted):
+		return 0
+	case converted >= math.MaxInt64: // float64(MaxInt64) is 2^63, already out of range
+		return math.MaxInt64
+	case converted <= math.MinInt64:
+		return math.MinInt64
+	}
+	return int64(converted)
+}
+
+// decimalsOf is how many minor-unit digits a currency has: 2 for the euro, 0
+// for the yen, 3 for the Kuwaiti dinar. The catalogue answers first, then the
+// ISO 4217 exceptions below (a base currency may sit outside the catalogue),
+// and two digits otherwise, which is what most currencies use.
+func decimalsOf(code string) int {
+	code = normalise(code)
+	for _, unit := range catalogue {
+		if unit.Code == code {
+			return unit.Decimals
+		}
+	}
+	if decimals, found := isoDecimals[code]; found {
+		return decimals
+	}
+	return 2
+}
+
+// isoDecimals lists the ISO 4217 currencies outside the catalogue whose minor
+// unit is not a hundredth.
+var isoDecimals = map[string]int{
+	// Three decimals.
+	"BHD": 3, "IQD": 3, "JOD": 3, "KWD": 3, "LYD": 3, "OMR": 3, "TND": 3,
+	// No minor unit.
+	"BIF": 0, "CLP": 0, "DJF": 0, "GNF": 0, "KMF": 0, "PYG": 0, "RWF": 0,
+	"UGX": 0, "VND": 0, "VUV": 0, "XAF": 0, "XOF": 0, "XPF": 0,
 }
 
 // Format renders a minor-unit amount in one currency, for a human. A currency
@@ -281,7 +387,7 @@ func (e *Exchange) Format(minor int64, code string) string {
 
 	unit, found := e.Unit(code)
 	if !found {
-		unit = Unit{Code: code, Symbol: code, Decimals: 2}
+		unit = Unit{Code: code, Symbol: code, Decimals: decimalsOf(code)}
 	}
 
 	// The sign leads, ahead of the symbol, whether or not the currency has a
@@ -326,7 +432,8 @@ func (e *Exchange) fetch(ctx context.Context) (map[string]float64, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer response.Body.Close()
+	// The body is only read; a failure to close it leaves nothing to undo.
+	defer func() { _ = response.Body.Close() }()
 
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("currency: the rate provider answered %d", response.StatusCode)
@@ -335,15 +442,25 @@ func (e *Exchange) fetch(ctx context.Context) (map[string]float64, error) {
 	var body struct {
 		Rates map[string]float64 `json:"rates"`
 	}
-	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
-		return nil, err
-	}
-	if len(body.Rates) == 0 {
-		return nil, fmt.Errorf("currency: the rate provider returned no rate")
+	if err := json.NewDecoder(io.LimitReader(response.Body, maxBody)).Decode(&body); err != nil {
+		return nil, fmt.Errorf("currency: reading the rate provider's answer: %w", err)
 	}
 
-	body.Rates[e.base] = 1
-	return body.Rates, nil
+	// A rate that is zero, negative, infinite or NaN would turn every
+	// conversion into nonsense (or an overflow): it is dropped, and the
+	// currency falls back to the base like one that is not quoted.
+	rates := make(map[string]float64, len(body.Rates)+1)
+	for code, rate := range body.Rates {
+		if rate > 0 && !math.IsInf(rate, 0) && !math.IsNaN(rate) {
+			rates[normalise(code)] = rate
+		}
+	}
+	if len(rates) == 0 {
+		return nil, ErrNoRate
+	}
+
+	rates[e.base] = 1
+	return rates, nil
 }
 
 // offered narrows the catalogue to what a configuration asked for, the base
@@ -353,7 +470,7 @@ func offered(base string, wanted []string) []Unit {
 	if len(wanted) == 0 {
 		units := append([]Unit(nil), catalogue...)
 		if !holds(units, base) {
-			units = append([]Unit{{Code: base, Symbol: base, Name: base, Decimals: 2}}, units...)
+			units = append([]Unit{{Code: base, Symbol: base, Name: base, Decimals: decimalsOf(base)}}, units...)
 		}
 		return units
 	}
@@ -370,7 +487,7 @@ func offered(base string, wanted []string) []Unit {
 		}
 	}
 	if !holds(units, base) {
-		units = append([]Unit{{Code: base, Symbol: base, Name: base, Decimals: 2}}, units...)
+		units = append([]Unit{{Code: base, Symbol: base, Name: base, Decimals: decimalsOf(base)}}, units...)
 	}
 	return units
 }

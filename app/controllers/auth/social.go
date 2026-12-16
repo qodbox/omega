@@ -4,6 +4,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 
 	service "omega/app/services/auth"
+	"omega/internal/audit"
 	oauth "omega/internal/auth"
 )
 
@@ -35,7 +36,14 @@ func (s *SocialController) Redirect(c fiber.Ctx) error {
 	if !s.knows(c.Params("provider")) {
 		return fiber.NewError(fiber.StatusNotFound, "This provider is not enabled.")
 	}
-	return oauth.BeginOAuth(c, c.Params("provider"))
+	if s.guard == nil {
+		return fiber.NewError(fiber.StatusServiceUnavailable, "Social sign-in is not configured.")
+	}
+	target, err := s.guard.BeginOAuth(c, c.Params("provider"))
+	if err != nil {
+		return fiber.NewError(fiber.StatusBadRequest, "This provider cannot start a sign-in.")
+	}
+	return c.Redirect().Status(fiber.StatusTemporaryRedirect).To(target)
 }
 
 func (s *SocialController) Callback(c fiber.Ctx) error {
@@ -43,16 +51,27 @@ func (s *SocialController) Callback(c fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusNotFound, "This provider is not enabled.")
 	}
 
-	external, err := oauth.CompleteOAuth(c, c.Params("provider"))
+	if s.guard == nil {
+		return fiber.NewError(fiber.StatusServiceUnavailable, "Social sign-in is not configured.")
+	}
+	external, err := s.guard.CompleteOAuth(c, c.Params("provider"))
 	if err != nil {
 		return fiber.NewError(fiber.StatusUnauthorized, "The provider refused the sign-in.")
 	}
 
-	session, err := s.auth.SignInWithProvider(c.Context(), external)
+	session, err := s.auth.SignInWithProvider(audit.WithClientIP(c.Context(), c.IP()), external)
 	if err != nil {
 		return translate(err)
 	}
-	return answerSession(c, s.guard, fiber.StatusOK, session)
+	// The callback is a top-level navigation: it cannot echo the CSRF cookie,
+	// and the signed state already ties it to the browser that started.
+	if s.guard.BrowserMode(c) {
+		if err := s.guard.SetSession(c, session.Tokens); err != nil {
+			return err
+		}
+		return c.JSON(cookieBody(s.guard, session))
+	}
+	return c.JSON(sessionResponse(session))
 }
 
 func (s *SocialController) knows(name string) bool {

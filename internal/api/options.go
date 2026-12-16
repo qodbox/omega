@@ -19,8 +19,6 @@ const (
 // resource: an actor holding "<plural>.any" sees and writes every row.
 const AbilityAny = "any"
 
-var everyAction = []string{ActionList, ActionView, ActionCreate, ActionUpdate, ActionDelete}
-
 // Option shapes a resource at registration. Options are applied in order, at
 // boot, before the routes and the GraphQL schema are built.
 type Option func(*Resource)

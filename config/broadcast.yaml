@@ -1,0 +1,16 @@
+# Server-sent events and WebSocket (internal/broadcast).
+#
+# bus decides how a message published on one process reaches the streams and
+# sockets held by the others (API replicas, queue workers, scheduler):
+#   auto      PostgreSQL LISTEN/NOTIFY when the default connection is
+#             PostgreSQL, otherwise in-process only (logged once at boot)
+#   postgres  LISTEN/NOTIFY, refused at boot on another engine
+#   memory    in-process only: a message reaches the clients of the process
+#             that published it and no other replica
+# With the PostgreSQL bus a message is limited to 7000 bytes once encoded:
+# a larger one is refused with an error, never cut off.
+bus: ${BROADCAST_BUS:-auto}
+
+# NOTIFY channel shared by the processes. Change it only when two
+# applications share one database.
+channel: ${BROADCAST_CHANNEL:-omega_broadcast}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -193,10 +194,10 @@ func unpack(target stack, dir, api string) ([]string, error) {
 		}
 
 		destination := filepath.Join(dir, relative)
-		if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(destination), generatedDirMode); err != nil {
 			return err
 		}
-		if err := os.WriteFile(destination, raw, 0o644); err != nil {
+		if err := os.WriteFile(destination, raw, generatedFileMode); err != nil {
 			return err
 		}
 		written = append(written, destination)
@@ -264,10 +265,50 @@ Add them later with:
 	return nil
 }
 
+// errNotRunnable refuses a step whose program is not a known package manager.
+var errNotRunnable = errors.New("not a known package manager")
+
+// stepCommand builds the process of one provisioning step. The program must be
+// one of the package managers of pkgmanager.go or their dlx runners, each named
+// by a literal below: whatever the step holds, nothing else can be started.
+// The arguments come from the same fixed tables (manager, stack) and reach the
+// program as separate argv entries, never through a shell.
+//
+// gosec G204 reports the variable argument list of each exec.Command below;
+// the program is a literal from the closed list and the arguments are built
+// only by provision from the managers and stacks tables (no user input), so
+// the report is a false positive for this function only.
+//
+//nolint:gosec // G204: literal program from a closed list, arguments from fixed tables.
+func stepCommand(step []string) (*exec.Cmd, error) {
+	if len(step) == 0 {
+		return nil, fmt.Errorf("refusing to run an empty step: %w", errNotRunnable)
+	}
+	args := step[1:]
+	switch step[0] {
+	case "bun":
+		return exec.Command("bun", args...), nil
+	case "bunx":
+		return exec.Command("bunx", args...), nil
+	case "pnpm":
+		return exec.Command("pnpm", args...), nil
+	case "yarn":
+		return exec.Command("yarn", args...), nil
+	case "npm":
+		return exec.Command("npm", args...), nil
+	case "npx":
+		return exec.Command("npx", args...), nil
+	}
+	return nil, fmt.Errorf("refusing to run %q: %w", strings.Join(step, " "), errNotRunnable)
+}
+
 func runIn(dir string, step []string) error {
+	run, err := stepCommand(step)
+	if err != nil {
+		return err
+	}
 	fmt.Println("\n$", strings.Join(step, " "))
 
-	run := exec.Command(step[0], step[1:]...)
 	run.Dir = dir
 	run.Stdout, run.Stderr, run.Stdin = os.Stdout, os.Stderr, os.Stdin
 

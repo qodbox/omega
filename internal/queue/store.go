@@ -8,22 +8,20 @@ import (
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
-
-	"omega/app/models"
 )
 
 type gormStore struct{ db *gorm.DB }
 
 func NewStore(db *gorm.DB) Store { return &gormStore{db: db} }
 
-func (s *gormStore) dialect() string { return strings.ToLower(s.db.Dialector.Name()) }
+func (s *gormStore) dialect() string { return strings.ToLower(s.db.Name()) }
 
 func (s *gormStore) Push(ctx context.Context, job NewJob) (bool, error) {
-	row := models.Job{
+	row := Job{
 		Queue:     job.Queue,
 		Name:      job.Name,
 		Payload:   job.Payload,
-		Status:    models.JobPending,
+		Status:    JobPending,
 		MaxTries:  job.MaxTries,
 		TimeoutMs: job.Timeout.Milliseconds(),
 		RunAt:     job.RunAt,
@@ -54,7 +52,7 @@ func (s *gormStore) Push(ctx context.Context, job NewJob) (bool, error) {
 // subquery is atomic there.
 func (s *gormStore) Claim(ctx context.Context, queues []string, now time.Time) (*Entry, error) {
 	var (
-		job models.Job
+		job Job
 		err error
 	)
 
@@ -76,27 +74,27 @@ func (s *gormStore) Claim(ctx context.Context, queues []string, now time.Time) (
 	return toEntry(job), nil
 }
 
-func (s *gormStore) claimReturning(ctx context.Context, queues []string, now time.Time, lock string) (models.Job, error) {
+func (s *gormStore) claimReturning(ctx context.Context, queues []string, now time.Time, lock string) (Job, error) {
 	filter, args := dueFilter(queues, now)
 
 	statement := `UPDATE jobs SET status = ?, attempts = attempts + 1, claimed_at = ?, updated_at = ?
 WHERE status = ? AND id = (SELECT id FROM jobs WHERE ` + filter + ` ORDER BY run_at, id LIMIT 1` + lock + `)
 RETURNING id, queue, name, payload, attempts, max_tries, last_error, unique_key, timeout_ms`
 
-	values := append([]any{models.JobRunning, now, now, models.JobPending}, args...)
+	values := append([]any{JobRunning, now, now, JobPending}, args...)
 
-	var rows []models.Job
+	var rows []Job
 	if err := s.db.WithContext(ctx).Raw(statement, values...).Scan(&rows).Error; err != nil {
-		return models.Job{}, err
+		return Job{}, err
 	}
 	if len(rows) == 0 {
-		return models.Job{}, gorm.ErrRecordNotFound
+		return Job{}, gorm.ErrRecordNotFound
 	}
 	return rows[0], nil
 }
 
-func (s *gormStore) claimLocked(ctx context.Context, queues []string, now time.Time) (models.Job, error) {
-	var job models.Job
+func (s *gormStore) claimLocked(ctx context.Context, queues []string, now time.Time) (Job, error) {
+	var job Job
 
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		filter, args := dueFilter(queues, now)
@@ -105,10 +103,10 @@ func (s *gormStore) claimLocked(ctx context.Context, queues []string, now time.T
 			return err
 		}
 
-		result := tx.Model(&models.Job{}).
-			Where("id = ? AND status = ?", job.ID, models.JobPending).
+		result := tx.Model(&Job{}).
+			Where("id = ? AND status = ?", job.ID, JobPending).
 			Updates(map[string]any{
-				"status":     models.JobRunning,
+				"status":     JobRunning,
 				"attempts":   gorm.Expr("attempts + 1"),
 				"claimed_at": now,
 				"updated_at": now,
@@ -127,7 +125,7 @@ func (s *gormStore) claimLocked(ctx context.Context, queues []string, now time.T
 
 func dueFilter(queues []string, now time.Time) (string, []any) {
 	filter := "status = ? AND run_at <= ?"
-	args := []any{models.JobPending, now}
+	args := []any{JobPending, now}
 	if len(queues) > 0 {
 		filter += " AND queue IN ?"
 		args = append(args, queues)
@@ -135,7 +133,7 @@ func dueFilter(queues []string, now time.Time) (string, []any) {
 	return filter, args
 }
 
-func toEntry(job models.Job) *Entry {
+func toEntry(job Job) *Entry {
 	entry := &Entry{
 		ID:        job.ID,
 		Queue:     job.Queue,
@@ -157,8 +155,8 @@ func toEntry(job models.Job) *Entry {
 // followed by another worker's claim bumps the counter, which fences off the
 // first worker.
 func (s *gormStore) claimed(ctx context.Context, entry *Entry) *gorm.DB {
-	return s.db.WithContext(ctx).Model(&models.Job{}).
-		Where("id = ? AND status = ? AND attempts = ?", entry.ID, models.JobRunning, entry.Attempts)
+	return s.db.WithContext(ctx).Model(&Job{}).
+		Where("id = ? AND status = ? AND attempts = ?", entry.ID, JobRunning, entry.Attempts)
 }
 
 func affected(result *gorm.DB) error {
@@ -181,7 +179,7 @@ func (s *gormStore) Release(ctx context.Context, entry *Entry, runAt time.Time, 
 		attempts = gorm.Expr("attempts - 1")
 	}
 	return affected(s.claimed(ctx, entry).Updates(map[string]any{
-		"status":     models.JobPending,
+		"status":     JobPending,
 		"run_at":     runAt,
 		"attempts":   attempts,
 		"last_error": failure,
@@ -192,7 +190,7 @@ func (s *gormStore) Release(ctx context.Context, entry *Entry, runAt time.Time, 
 
 func (s *gormStore) Fail(ctx context.Context, entry *Entry, failure string) error {
 	return affected(s.claimed(ctx, entry).Updates(map[string]any{
-		"status":     models.JobFailed,
+		"status":     JobFailed,
 		"last_error": failure,
 		"claimed_at": nil,
 		// A failed job no longer holds its key: the next dispatch must go in.
@@ -203,13 +201,13 @@ func (s *gormStore) Fail(ctx context.Context, entry *Entry, failure string) erro
 
 func (s *gormStore) Complete(ctx context.Context, entry *Entry) error {
 	return affected(s.db.WithContext(ctx).
-		Where("id = ? AND status = ? AND attempts = ?", entry.ID, models.JobRunning, entry.Attempts).
-		Delete(&models.Job{}))
+		Where("id = ? AND status = ? AND attempts = ?", entry.ID, JobRunning, entry.Attempts).
+		Delete(&Job{}))
 }
 
 func (s *gormStore) Failed(ctx context.Context, limit int) ([]Entry, error) {
-	var jobs []models.Job
-	if err := s.db.WithContext(ctx).Where("status = ?", models.JobFailed).
+	var jobs []Job
+	if err := s.db.WithContext(ctx).Where("status = ?", JobFailed).
 		Order("updated_at desc").Limit(limit).Find(&jobs).Error; err != nil {
 		return nil, err
 	}
@@ -225,13 +223,13 @@ func (s *gormStore) Failed(ctx context.Context, limit int) ([]Entry, error) {
 }
 
 func (s *gormStore) Retry(ctx context.Context, id uint) (int64, error) {
-	query := s.db.WithContext(ctx).Model(&models.Job{}).Where("status = ?", models.JobFailed)
+	query := s.db.WithContext(ctx).Model(&Job{}).Where("status = ?", JobFailed)
 	if id > 0 {
 		query = query.Where("id = ?", id)
 	}
 
 	result := query.Updates(map[string]any{
-		"status":     models.JobPending,
+		"status":     JobPending,
 		"attempts":   0,
 		"run_at":     time.Now(),
 		"last_error": "",
@@ -247,14 +245,14 @@ func (s *gormStore) Purge(ctx context.Context, status string) (int64, error) {
 	} else {
 		query = query.Session(&gorm.Session{AllowGlobalUpdate: true})
 	}
-	result := query.Delete(&models.Job{})
+	result := query.Delete(&Job{})
 	return result.RowsAffected, result.Error
 }
 
 func (s *gormStore) Pending(ctx context.Context) (int64, error) {
 	var total int64
-	err := s.db.WithContext(ctx).Model(&models.Job{}).
-		Where("status = ?", models.JobPending).Count(&total).Error
+	err := s.db.WithContext(ctx).Model(&Job{}).
+		Where("status = ?", JobPending).Count(&total).Error
 	return total, err
 }
 
@@ -263,12 +261,12 @@ func (s *gormStore) Counts(ctx context.Context) (map[string]int64, error) {
 		Status string
 		Total  int64
 	}
-	if err := s.db.WithContext(ctx).Model(&models.Job{}).
+	if err := s.db.WithContext(ctx).Model(&Job{}).
 		Select("status, COUNT(*) AS total").Group("status").Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 
-	counts := map[string]int64{models.JobPending: 0, models.JobRunning: 0, models.JobFailed: 0}
+	counts := map[string]int64{JobPending: 0, JobRunning: 0, JobFailed: 0}
 	for _, row := range rows {
 		counts[row.Status] = row.Total
 	}
@@ -282,10 +280,10 @@ func (s *gormStore) Reclaim(ctx context.Context, olderThan time.Time) (int64, in
 	now := time.Now()
 	// The dead run counted as an attempt when it was claimed: a job that
 	// crashes its worker every time ends in failed instead of looping.
-	exhausted := s.db.WithContext(ctx).Model(&models.Job{}).
-		Where("status = ? AND claimed_at < ? AND attempts >= max_tries", models.JobRunning, olderThan).
+	exhausted := s.db.WithContext(ctx).Model(&Job{}).
+		Where("status = ? AND claimed_at < ? AND attempts >= max_tries", JobRunning, olderThan).
 		Updates(map[string]any{
-			"status":     models.JobFailed,
+			"status":     JobFailed,
 			"last_error": LostWorker,
 			"claimed_at": nil,
 			"unique_key": nil,
@@ -295,10 +293,10 @@ func (s *gormStore) Reclaim(ctx context.Context, olderThan time.Time) (int64, in
 		return 0, 0, exhausted.Error
 	}
 
-	requeued := s.db.WithContext(ctx).Model(&models.Job{}).
-		Where("status = ? AND claimed_at < ?", models.JobRunning, olderThan).
+	requeued := s.db.WithContext(ctx).Model(&Job{}).
+		Where("status = ? AND claimed_at < ?", JobRunning, olderThan).
 		Updates(map[string]any{
-			"status":     models.JobPending,
+			"status":     JobPending,
 			"last_error": LostWorker,
 			"claimed_at": nil,
 			"run_at":     now,
@@ -312,6 +310,6 @@ func (s *gormStore) Sweep(ctx context.Context, status string, olderThan time.Tim
 	if status != "" {
 		query = query.Where("status = ?", status)
 	}
-	result := query.Delete(&models.Job{})
+	result := query.Delete(&Job{})
 	return result.RowsAffected, result.Error
 }

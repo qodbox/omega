@@ -3,23 +3,44 @@ package integration
 import (
 	"net/http"
 	"testing"
+	"time"
 )
 
-func TestRegisterReturnsUserAndTokens(t *testing.T) {
+// Register answers 202 with a message and opens no session: no token in the
+// body, no cookie. The account is usable right away through /auth/login.
+func TestRegisterAcceptsAndOpensNoSession(t *testing.T) {
 	s := boot(t)
 
-	answer := s.signUp("ada@integration.test")
+	answer := s.post("/api/auth/register", map[string]any{
+		"name": "Ada", "email": "ada@integration.test", "password": password,
+	})
 
-	if answer.status != http.StatusCreated {
-		t.Fatalf("status = %d, want 201 — %s", answer.status, answer.raw)
+	if answer.status != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 — %s", answer.status, answer.raw)
 	}
-	if email := answer.data()["email"]; email != "ada@integration.test" {
+	if answer.body["message"] == "" || answer.body["message"] == nil {
+		t.Errorf("no message in the answer: %s", answer.raw)
+	}
+	for _, key := range []string{"tokens", "data", "token_type", "expires_at"} {
+		if _, present := answer.body[key]; present {
+			t.Errorf("register answered %q: %s", key, answer.raw)
+		}
+	}
+	if cookies := answer.header.Values("Set-Cookie"); len(cookies) != 0 {
+		t.Errorf("register set cookies: %v", cookies)
+	}
+
+	login := s.signIn("ada@integration.test")
+	if login.status != http.StatusOK {
+		t.Fatalf("login after register: status = %d — %s", login.status, login.raw)
+	}
+	if email := login.data()["email"]; email != "ada@integration.test" {
 		t.Errorf("email = %v", email)
 	}
-	if answer.tokens()["access_token"] == "" {
-		t.Error("no access token in the answer")
+	if login.tokens()["access_token"] == "" {
+		t.Error("no access token in the login answer")
 	}
-	if _, leaked := answer.data()["password"]; leaked {
+	if _, leaked := login.data()["password"]; leaked {
 		t.Error("the password hash reached the client")
 	}
 }
@@ -41,19 +62,89 @@ func TestRegisterRejectsAnInvalidBody(t *testing.T) {
 	}
 }
 
-func TestRegisterRefusesADuplicateEmail(t *testing.T) {
+// A taken address gets the very answer a new one gets, and the existing
+// account is neither duplicated nor changed: its password still works, the
+// one typed by the second registrant does not.
+func TestRegisterOfATakenEmailIsAcceptedAndChangesNothing(t *testing.T) {
 	s := boot(t)
 	s.signUp("twice@integration.test")
+	s.token = ""
+
+	var before struct {
+		Password string
+		Name     string
+	}
+	s.app.DB.Table("users").Select("password, name").Where("email = ?", "twice@integration.test").Scan(&before)
 
 	answer := s.post("/api/auth/register", map[string]any{
-		"name": "Other", "email": "twice@integration.test", "password": "correct-horse-battery",
+		"name": "Other", "email": "Twice@Integration.test", "password": "another-long-passphrase",
 	})
-
-	if answer.status != http.StatusUnprocessableEntity {
-		t.Fatalf("status = %d, want 422", answer.status)
+	if answer.status != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 — %s", answer.status, answer.raw)
 	}
-	if _, reported := answer.errors()["email"]; !reported {
-		t.Error("the duplicate was not reported on the email field")
+	if len(answer.errors()) != 0 {
+		t.Errorf("the duplicate was reported: %s", answer.raw)
+	}
+
+	var count int64
+	s.app.DB.Table("users").Where("email = ?", "twice@integration.test").Count(&count)
+	if count != 1 {
+		t.Fatalf("accounts for the address = %d, want 1", count)
+	}
+	var after struct {
+		Password string
+		Name     string
+	}
+	s.app.DB.Table("users").Select("password, name").Where("email = ?", "twice@integration.test").Scan(&after)
+	if after != before {
+		t.Error("registering a taken address changed the existing account")
+	}
+	if login := s.post("/api/auth/login", map[string]any{
+		"email": "twice@integration.test", "password": "another-long-passphrase",
+	}); login.status != http.StatusUnauthorized {
+		t.Errorf("the second registrant's password signs in: %d", login.status)
+	}
+	if login := s.signIn("twice@integration.test"); login.status != http.StatusOK {
+		t.Errorf("the owner can no longer sign in: %d", login.status)
+	}
+}
+
+// RG-06.C3: the answers for a new and a taken address are byte-identical
+// (status, body, no Set-Cookie), in bearer and in cookie mode, so register
+// cannot be used to test whether an address has an account.
+func TestRegisterAnswersANewAndATakenEmailIdentically(t *testing.T) {
+	for _, cookies := range []bool{false, true} {
+		s := boot(t)
+		s.signUp("taken@integration.test")
+		s.token = ""
+		s.cookies = cookies
+		s.jar = nil
+
+		register := func(email string) response {
+			return s.post("/api/auth/register", map[string]any{
+				"name": "Probe", "email": email, "password": "probe-long-passphrase",
+			})
+		}
+		fresh := register("fresh@integration.test")
+		taken := register("taken@integration.test")
+
+		if fresh.status != http.StatusAccepted || taken.status != fresh.status {
+			t.Fatalf("cookies=%v: status new = %d, taken = %d, want 202 for both", cookies, fresh.status, taken.status)
+		}
+		if fresh.raw != taken.raw {
+			t.Errorf("cookies=%v: bodies differ:\n new:   %s\n taken: %s", cookies, fresh.raw, taken.raw)
+		}
+		for name, answer := range map[string]response{"new": fresh, "taken": taken} {
+			if set := answer.header.Values("Set-Cookie"); len(set) != 0 {
+				t.Errorf("cookies=%v: %s address set cookies: %v", cookies, name, set)
+			}
+			if _, present := answer.body["tokens"]; present {
+				t.Errorf("cookies=%v: %s address answered tokens", cookies, name)
+			}
+		}
+		if len(s.jar) != 0 {
+			t.Errorf("cookies=%v: register left cookies in the jar: %v", cookies, s.jar)
+		}
 	}
 }
 
@@ -147,6 +238,29 @@ func TestTheBearerPrefixIsForgiving(t *testing.T) {
 		s.token = header
 		if answer := s.get("/api/auth/me"); answer.status != http.StatusOK {
 			t.Errorf("%s: status = %d, want 200", name, answer.status)
+		}
+	}
+}
+
+// Both paths of registration wait for the floor, so creating an account and
+// quietly refusing a taken address take the same time.
+func TestRegisterTakesAtLeastTheFloorOnBothPaths(t *testing.T) {
+	const floor = 400 * time.Millisecond
+	s := bootWith(t, map[string]string{"AUTH_REGISTER_FLOOR": floor.String()})
+	s.signUp("deja-pris@integration.test")
+	s.token = ""
+
+	for _, email := range []string{"tout-neuf@integration.test", "deja-pris@integration.test"} {
+		start := time.Now()
+		answer := s.post("/api/auth/register", map[string]any{
+			"name": "Chrono", "email": email, "password": "chrono-long-passphrase",
+		})
+		took := time.Since(start)
+		if answer.status != http.StatusAccepted {
+			t.Fatalf("%s: status %d, want 202", email, answer.status)
+		}
+		if took < floor {
+			t.Errorf("%s: answered in %s, below the %s floor", email, took, floor)
 		}
 	}
 }

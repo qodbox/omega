@@ -37,6 +37,11 @@ type BillingSubscription struct {
 	CurrentPeriodEnd  *time.Time `json:"current_period_end,omitempty"`
 	EndedAt           *time.Time `json:"ended_at,omitempty"`
 
+	// StripeEventAt is the created time (Unix seconds, Stripe's clock) of the
+	// newest webhook event applied to this row. A non-terminal event older
+	// than it arrived out of order and is ignored. 0 means none yet.
+	StripeEventAt int64 `gorm:"not null;default:0" json:"-"`
+
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }

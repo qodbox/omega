@@ -40,6 +40,16 @@ proxy_header: ${APP_PROXY_HEADER:-}
 trusted_proxies: ${APP_TRUSTED_PROXIES:-}
 
 ratelimit:
+  # Where the limiters count. "database": the rate_limits table, shared by
+  # every replica, so a limit holds across all of them. "memory": this
+  # process alone (the limit is multiplied by the number of replicas).
+  # "auto": the database on PostgreSQL or MySQL, memory on SQLite.
+  store: ${RATELIMIT_STORE:-auto}
+  # Where the limiter on every route (max/window below) counts, when it
+  # should differ from store, e.g. "memory" to spare the database one write
+  # per request. Empty: the same as store.
+  global_store: ${RATELIMIT_GLOBAL_STORE:-}
+
   # Every route. 0 disables it.
   max: ${RATELIMIT_MAX:-0}
   window: ${RATELIMIT_WINDOW:-1m}

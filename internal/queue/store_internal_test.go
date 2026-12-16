@@ -7,8 +7,6 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
-
-	"omega/app/models"
 )
 
 func jobsDB(t *testing.T) *gorm.DB {
@@ -18,7 +16,7 @@ func jobsDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("ouverture: %v", err)
 	}
-	if err := db.AutoMigrate(&models.Job{}); err != nil {
+	if err := db.AutoMigrate(&Job{}); err != nil {
 		t.Fatalf("migration: %v", err)
 	}
 	return db
@@ -29,16 +27,16 @@ func TestPurgeRemovesOnlyTheAskedStatus(t *testing.T) {
 	store := NewStore(db)
 	ctx := context.Background()
 
-	rows := []models.Job{
-		{Name: "a", Queue: "default", Status: models.JobFailed},
-		{Name: "b", Queue: "default", Status: models.JobFailed},
-		{Name: "c", Queue: "default", Status: models.JobPending},
+	rows := []Job{
+		{Name: "a", Queue: "default", Status: JobFailed},
+		{Name: "b", Queue: "default", Status: JobFailed},
+		{Name: "c", Queue: "default", Status: JobPending},
 	}
 	if err := db.Create(&rows).Error; err != nil {
 		t.Fatal(err)
 	}
 
-	removed, err := store.Purge(ctx, models.JobFailed)
+	removed, err := store.Purge(ctx, JobFailed)
 	if err != nil {
 		t.Fatalf("Purge: %v", err)
 	}
@@ -56,9 +54,9 @@ func TestPurgeWithoutStatusEmptiesTheTable(t *testing.T) {
 	db := jobsDB(t)
 	store := NewStore(db)
 
-	if err := db.Create(&[]models.Job{
-		{Name: "a", Queue: "default", Status: models.JobFailed},
-		{Name: "b", Queue: "default", Status: models.JobPending},
+	if err := db.Create(&[]Job{
+		{Name: "a", Queue: "default", Status: JobFailed},
+		{Name: "b", Queue: "default", Status: JobPending},
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -77,10 +75,10 @@ func TestReclaimReturnsStaleRunningJobsToPending(t *testing.T) {
 	stale := time.Now().Add(-time.Hour)
 	fresh := time.Now()
 
-	if err := db.Create(&[]models.Job{
-		{Name: "abandonnee", Queue: "default", Status: models.JobRunning, ClaimedAt: &stale},
-		{Name: "en-cours", Queue: "default", Status: models.JobRunning, ClaimedAt: &fresh},
-		{Name: "en-attente", Queue: "default", Status: models.JobPending},
+	if err := db.Create(&[]Job{
+		{Name: "abandonnee", Queue: "default", Status: JobRunning, ClaimedAt: &stale},
+		{Name: "en-cours", Queue: "default", Status: JobRunning, ClaimedAt: &fresh},
+		{Name: "en-attente", Queue: "default", Status: JobPending},
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +96,7 @@ func TestReclaimReturnsStaleRunningJobsToPending(t *testing.T) {
 		t.Fatalf("en attente = %d, %v", pending, err)
 	}
 
-	var revived models.Job
+	var revived Job
 	if err := db.Where("name = ?", "abandonnee").Take(&revived).Error; err != nil {
 		t.Fatal(err)
 	}

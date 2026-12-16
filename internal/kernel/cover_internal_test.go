@@ -137,9 +137,7 @@ func TestRequestIDIsEmptyWhenNothingSetIt(t *testing.T) {
 		return c.SendStatus(fiber.StatusOK)
 	})
 
-	if _, err := app.Test(httptest.NewRequest("GET", "/", nil), fiber.TestConfig{Timeout: 0, FailOnTimeout: false}); err != nil {
-		t.Fatal(err)
-	}
+	fiberAnswer(t, app, httptest.NewRequest("GET", "/", nil))
 	if seen != "" {
 		t.Errorf("sans identifiant pose, requestID = %q", seen)
 	}
@@ -155,9 +153,7 @@ func TestRequestIDReadsWhatTheMiddlewareStored(t *testing.T) {
 		return c.SendStatus(fiber.StatusOK)
 	})
 
-	if _, err := app.Test(httptest.NewRequest("GET", "/", nil), fiber.TestConfig{Timeout: 0, FailOnTimeout: false}); err != nil {
-		t.Fatal(err)
-	}
+	fiberAnswer(t, app, httptest.NewRequest("GET", "/", nil))
 	if seen != "abc-123" {
 		t.Errorf("requestID = %q", seen)
 	}
@@ -172,9 +168,7 @@ func TestRateKeyFallsBackToTheAddress(t *testing.T) {
 		return c.SendStatus(fiber.StatusOK)
 	})
 
-	if _, err := app.Test(httptest.NewRequest("GET", "/", nil), fiber.TestConfig{Timeout: 0, FailOnTimeout: false}); err != nil {
-		t.Fatal(err)
-	}
+	fiberAnswer(t, app, httptest.NewRequest("GET", "/", nil))
 	if !strings.HasPrefix(seen, "ip:") {
 		t.Errorf("sans jeton, rateKey = %q, attendu un prefixe ip:", seen)
 	}
@@ -193,16 +187,12 @@ func TestRateKeyIgnoresUnverifiedTokens(t *testing.T) {
 
 	first := httptest.NewRequest("GET", "/", nil)
 	first.Header.Set("Authorization", "Bearer entete.charge.signature-un-0123456789")
-	if _, err := app.Test(first, fiber.TestConfig{Timeout: 0, FailOnTimeout: false}); err != nil {
-		t.Fatal(err)
-	}
+	fiberAnswer(t, app, first)
 	one := seen
 
 	second := httptest.NewRequest("GET", "/", nil)
 	second.Header.Set("Authorization", "Bearer entete.charge.signature-deux-9876543210")
-	if _, err := app.Test(second, fiber.TestConfig{Timeout: 0, FailOnTimeout: false}); err != nil {
-		t.Fatal(err)
-	}
+	fiberAnswer(t, app, second)
 
 	if !strings.HasPrefix(one, "ip:") {
 		t.Errorf("avec jeton, rateKey = %q, attendu un prefixe ip:", one)
@@ -218,7 +208,7 @@ func covConfig(t *testing.T, body string) *Config {
 	covIsolateEnv(t)
 
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "app.yaml"), []byte(body), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "app.yaml"), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -234,7 +224,10 @@ func covIsolateEnv(t *testing.T) {
 
 	covChdir(t, t.TempDir())
 
-	for _, name := range []string{"APP_PORT", "APP_HOST", "APP_PORT_ATTEMPTS"} {
+	// APP_ENV and APP_DEBUG too: a test that boots from the project root loads
+	// the developer's .env into the process (godotenv), and its APP_ENV would
+	// then override the app.yaml written by the next test.
+	for _, name := range []string{"APP_PORT", "APP_HOST", "APP_PORT_ATTEMPTS", "APP_ENV", "APP_DEBUG"} {
 		restore, had := os.LookupEnv(name)
 		if err := os.Unsetenv(name); err != nil {
 			t.Fatal(err)
@@ -353,15 +346,15 @@ func TestFindRootRecognisesEitherMarker(t *testing.T) {
 	for _, marker := range markers {
 		dir := t.TempDir()
 		full := filepath.Join(dir, marker)
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+		if err := os.WriteFile(full, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
 		deep := filepath.Join(dir, "app", "controllers", "user")
-		if err := os.MkdirAll(deep, 0o755); err != nil {
+		if err := os.MkdirAll(deep, 0o750); err != nil {
 			t.Fatal(err)
 		}
 
@@ -407,7 +400,7 @@ func TestEnterRootStaysPutAtTheRoot(t *testing.T) {
 func TestEnterRootClimbsFromASubdirectory(t *testing.T) {
 	dir := covProject(t)
 	deep := filepath.Join(dir, "app", "models")
-	if err := os.MkdirAll(deep, 0o755); err != nil {
+	if err := os.MkdirAll(deep, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	covChdir(t, deep)
@@ -449,10 +442,10 @@ func covProject(t *testing.T) string {
 
 	dir := t.TempDir()
 	full := filepath.Join(dir, "config", "app.yaml")
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(full, []byte("port: 3000\n"), 0o644); err != nil {
+	if err := os.WriteFile(full, []byte("port: 3000\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -553,7 +546,7 @@ func TestErrorHandlerHidesInternalsUnlessDebugging(t *testing.T) {
 
 func TestLoadConfigRefusesBrokenYaml(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "app.yaml"), []byte("port: [non\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "app.yaml"), []byte("port: [non\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -591,7 +584,7 @@ func TestWithConfigDirKeepsTheDefaultWhenGivenNothing(t *testing.T) {
 func TestWithoutChdirLeavesTheProcessWhereItIs(t *testing.T) {
 	dir := covProject(t)
 	deep := filepath.Join(dir, "app", "models")
-	if err := os.MkdirAll(deep, 0o755); err != nil {
+	if err := os.MkdirAll(deep, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	covChdir(t, deep)

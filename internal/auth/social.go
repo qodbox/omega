@@ -2,8 +2,10 @@ package auth
 
 import (
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/markbates/goth"
 	"github.com/markbates/goth/providers/discord"
@@ -25,27 +27,50 @@ type Social struct {
 
 func (s Social) enabled() bool { return s.Key != "" && s.Secret != "" }
 
+// oauthClient bounds the token exchange and the profile fetch of a social
+// sign-in. goth falls back to http.DefaultClient, which never times out: a
+// provider that stops answering would pin one goroutine and one connection per
+// callback, and a script replaying callbacks would pile them up.
+var oauthClient = &http.Client{Timeout: OAuthTimeout}
+
+// OAuthTimeout bounds one call to a provider (token exchange, profile).
+const OAuthTimeout = 10 * time.Second
+
 var builders = map[string]func(Social) goth.Provider{
 	"google": func(s Social) goth.Provider {
-		return google.New(s.Key, s.Secret, s.Callback, s.scopesOr("email", "profile")...)
+		p := google.New(s.Key, s.Secret, s.Callback, s.scopesOr("email", "profile")...)
+		p.HTTPClient = oauthClient
+		return p
 	},
 	"github": func(s Social) goth.Provider {
-		return github.New(s.Key, s.Secret, s.Callback, s.scopesOr("user:email")...)
+		p := github.New(s.Key, s.Secret, s.Callback, s.scopesOr("user:email")...)
+		p.HTTPClient = oauthClient
+		return p
 	},
 	"gitlab": func(s Social) goth.Provider {
-		return gitlab.New(s.Key, s.Secret, s.Callback, s.scopesOr("read_user")...)
+		p := gitlab.New(s.Key, s.Secret, s.Callback, s.scopesOr("read_user")...)
+		p.HTTPClient = oauthClient
+		return p
 	},
 	"microsoftonline": func(s Social) goth.Provider {
-		return microsoftonline.New(s.Key, s.Secret, s.Callback, s.scopesOr("openid", "email", "profile")...)
+		p := microsoftonline.New(s.Key, s.Secret, s.Callback, s.scopesOr("openid", "email", "profile")...)
+		p.HTTPClient = oauthClient
+		return p
 	},
 	"facebook": func(s Social) goth.Provider {
-		return facebook.New(s.Key, s.Secret, s.Callback, s.scopesOr("email")...)
+		p := facebook.New(s.Key, s.Secret, s.Callback, s.scopesOr("email")...)
+		p.HTTPClient = oauthClient
+		return p
 	},
 	"discord": func(s Social) goth.Provider {
-		return discord.New(s.Key, s.Secret, s.Callback, s.scopesOr(discord.ScopeIdentify, discord.ScopeEmail)...)
+		p := discord.New(s.Key, s.Secret, s.Callback, s.scopesOr(discord.ScopeIdentify, discord.ScopeEmail)...)
+		p.HTTPClient = oauthClient
+		return p
 	},
 	"linkedin": func(s Social) goth.Provider {
-		return linkedin.New(s.Key, s.Secret, s.Callback, s.scopesOr("r_liteprofile", "r_emailaddress")...)
+		p := linkedin.New(s.Key, s.Secret, s.Callback, s.scopesOr("r_liteprofile", "r_emailaddress")...)
+		p.HTTPClient = oauthClient
+		return p
 	},
 }
 

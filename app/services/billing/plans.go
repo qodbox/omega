@@ -62,10 +62,17 @@ func (s *Service) Plans(ctx context.Context, want string) ([]Offer, error) {
 			Settles:   strings.ToUpper(price.Currency),
 		}
 
-		if amount, charged := price.AmountIn(want); charged {
+		switch amount, charged := price.AmountIn(want); {
+		case charged:
 			offer.Amount, offer.Charged, offer.Settles = amount, true, want
-		} else {
+		case s.convertible(ctx, price.Currency, want):
 			offer.Amount = s.convert(ctx, price.UnitAmount, price.Currency, want)
+		default:
+			// No usable rate: the amount cannot be shown in the currency
+			// asked for. Labelling the unconverted figure with that currency
+			// would misquote the price, so it is quoted as charged.
+			offer.Amount, offer.Charged = price.UnitAmount, true
+			offer.Currency = strings.ToUpper(price.Currency)
 		}
 
 		offers = append(offers, offer)
@@ -101,6 +108,20 @@ func (s *Service) readsIn(want string) string {
 		return strings.ToUpper(strings.TrimSpace(want))
 	}
 	return s.currency.Normalise(want)
+}
+
+// convertible reports whether the exchange holds a usable rate for both
+// currencies.
+func (s *Service) convertible(ctx context.Context, from, to string) bool {
+	if strings.EqualFold(from, to) {
+		return true
+	}
+	if s.currency == nil {
+		return false
+	}
+	_, fromOK := s.currency.Rate(ctx, from)
+	_, toOK := s.currency.Rate(ctx, to)
+	return fromOK && toOK
 }
 
 func (s *Service) convert(ctx context.Context, minor int64, from, to string) int64 {
