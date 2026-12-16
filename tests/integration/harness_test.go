@@ -78,6 +78,11 @@ func bootWith(t *testing.T, env map[string]string) *server {
 	}
 
 	file := filepath.Join(t.TempDir(), "test.db")
+	// Each test gets its own SQLite file, whatever DB_CONNECTION the shell
+	// carries (the CI PostgreSQL job sets it for its migrate steps): a shared
+	// server database would mix the tests' rows and rate limit counters.
+	// Engine tests reach PostgreSQL and MySQL through OMEGA_TEST_*_DSN.
+	t.Setenv("DB_CONNECTION", "sqlite")
 	t.Setenv("DB_SQLITE_PATH", file)
 	t.Setenv("AUTH_SECRET", "an-integration-secret-long-enough-to-sign")
 	t.Setenv("APP_ENV", "testing")

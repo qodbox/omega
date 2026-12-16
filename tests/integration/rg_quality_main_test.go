@@ -29,6 +29,21 @@ func runIsolated(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, "integration: STORAGE_ROOT:", err)
 		return 1
 	}
+	// Every app booted here runs on its own SQLite file, whatever
+	// DB_CONNECTION the shell carries (the CI PostgreSQL job sets it for its
+	// migrate steps): a shared server database would mix the tests' rows and
+	// rate limit counters. Engine tests reach PostgreSQL and MySQL through
+	// OMEGA_TEST_*_DSN and set their own connection with t.Setenv.
+	for _, name := range []string{"DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD", "DB_SSLMODE"} {
+		if err := os.Unsetenv(name); err != nil {
+			fmt.Fprintln(os.Stderr, "integration:", name+":", err)
+			return 1
+		}
+	}
+	if err := os.Setenv("DB_CONNECTION", "sqlite"); err != nil {
+		fmt.Fprintln(os.Stderr, "integration: DB_CONNECTION:", err)
+		return 1
+	}
 	return m.Run()
 }
 
