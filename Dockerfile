@@ -1,7 +1,7 @@
 # Base images are pinned by version and digest: a rebuild gets the same
 # toolchain, and a retagged image cannot slip in. Bump both together, with the
 # go directive of go.mod (docker buildx imagetools inspect golang:<tag>).
-FROM golang:1.26.12-alpine@sha256:d34389256c71ba781b9caf896befc399bc5327885fe91de8d3edf449a6c04b2c AS build
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 
 WORKDIR /src
 
